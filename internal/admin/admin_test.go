@@ -1,0 +1,120 @@
+package admin
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/JackLaBarba/opds/internal/auth"
+	"github.com/JackLaBarba/opds/internal/storage"
+)
+
+func writeSampleEPUB(t *testing.T, dir, filename, title, author string) string {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	add := func(name, content string) {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte(content))
+	}
+	add("mimetype", "application/epub+zip")
+	add("META-INF/container.xml", `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`)
+	add("content.opf", `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>`+title+`</dc:title><dc:creator>`+author+`</dc:creator></metadata><manifest/></package>`)
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, filename)
+	if err := os.WriteFile(p, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestAddEditRebuildAndRemoveBook(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcDir := t.TempDir()
+	epubPath := writeSampleEPUB(t, srcDir, "neuromancer.epub", "Neuromancer", "William Gibson")
+
+	// 1. Add book
+	book, skipped, err := AddBook(ctx, store, epubPath, AddOptions{Tags: []string{"Cyberpunk"}})
+	if err != nil || skipped {
+		t.Fatalf("AddBook = (%v, %v, %v)", book, skipped, err)
+	}
+	if book.Title != "Neuromancer" || len(book.Tags) != 1 || book.Tags[0] != "Cyberpunk" {
+		t.Fatalf("unexpected book: %+v", book)
+	}
+
+	// 2. Duplicate add should be skipped
+	dup, skipped, err := AddBook(ctx, store, epubPath, AddOptions{})
+	if err != nil || !skipped || dup.ID != book.ID {
+		t.Fatalf("expected duplicate skip for %s, got (%v, %v, %v)", book.ID, dup, skipped, err)
+	}
+
+	// 3. Edit metadata
+	newTitle := "Neuromancer (Anniversary Edition)"
+	edited, err := EditBook(ctx, store, book.ID, EditOptions{
+		Title: &newTitle,
+		Tags:  []string{"Cyberpunk", "Sci-Fi"},
+	})
+	if err != nil {
+		t.Fatalf("EditBook: %v", err)
+	}
+	if edited.Title != newTitle || len(edited.Tags) != 2 {
+		t.Fatalf("unexpected edited book: %+v", edited)
+	}
+
+	// 4. Rebuild index preserves book ID from books/<id>/...
+	rebuilt, err := RebuildIndex(ctx, store)
+	if err != nil || len(rebuilt.Books) != 1 || rebuilt.Books[0].ID != book.ID {
+		t.Fatalf("RebuildIndex = (%+v, %v)", rebuilt, err)
+	}
+
+	// 5. Remove book deletes catalog entry and stored EPUB
+	if _, err := RemoveBook(ctx, store, book.ID); err != nil {
+		t.Fatalf("RemoveBook: %v", err)
+	}
+	books, err := ListBooks(ctx, store)
+	if err != nil || len(books) != 0 {
+		t.Fatalf("expected empty catalog after remove, got %d (%v)", len(books), err)
+	}
+}
+
+func TestLocalUsersBackendLifecycle(t *testing.T) {
+	ctx := context.Background()
+	backend := NewLocalUsersBackend(filepath.Join(t.TempDir(), "users.json"))
+
+	if err := AddOrUpdateUser(ctx, backend, "alice", "pass123"); err != nil {
+		t.Fatalf("AddOrUpdateUser: %v", err)
+	}
+	users, err := ListUsers(ctx, backend)
+	if err != nil || len(users) != 1 || users[0].Username != "alice" {
+		t.Fatalf("ListUsers = (%+v, %v)", users, err)
+	}
+
+	uf, err := backend.ReadUsers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := auth.VerifyPassword("pass123", uf.Users["alice"].Hash)
+	if err != nil || !ok {
+		t.Fatalf("stored hash failed verification: ok=%v err=%v", ok, err)
+	}
+
+	if err := RemoveUser(ctx, backend, "alice"); err != nil {
+		t.Fatalf("RemoveUser: %v", err)
+	}
+	users, _ = ListUsers(ctx, backend)
+	if len(users) != 0 {
+		t.Fatalf("expected 0 users, got %d", len(users))
+	}
+}

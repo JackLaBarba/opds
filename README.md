@@ -1,0 +1,153 @@
+# OPDS Ebook Server on Google Cloud
+
+A lightweight, password-protected **OPDS 1.2** ebook server written in Go and hosted on **Google Cloud Run** + **Google Cloud Storage**, designed for sharing a personal EPUB collection with friends for ~$0.00–$0.25/month.
+
+See [SPEC.md](SPEC.md) for the full architecture, security model, and cost breakdown.
+
+## Features
+
+- **OPDS 1.2 Atom XML** feeds compatible with KOReader, Moon+ Reader, Cantook (Aldiko), Thorium, PocketBook, Panels, FBReader, Calibre, and more:
+  - Root navigation (`/opds`), All Books (`/opds/all`), Recently Added (`/opds/recent`), Authors (`/opds/authors`), Series (`/opds/series`), Tags (`/opds/tags`), and OpenSearch (`/opds/opensearch.xml` + `/opds/search?q=...`).
+  - Streaming EPUB downloads with `ETag` and HTTP `Range` support.
+  - Pre-extracted JPEG covers and 300px thumbnails.
+- **Per-friend HTTP Basic Auth over HTTPS**:
+  - Passwords hashed with **Argon2id** and stored in **Google Cloud Secret Manager** (`opds-users`).
+  - Per-IP failed-login rate limiting (`429 Too Many Requests`), structured audit logging, and a short-TTL HMAC-keyed verified cache for fast thumbnail browsing.
+- **Zero-redeploy updates**: Adding or removing books via `opds-admin` updates `catalog.json` in GCS; Cloud Run picks up changes automatically within ~30 seconds.
+- **Read-only public surface**: No public upload or admin HTTP endpoints. Cloud Run runs under a dedicated service account with strictly read-only bucket access (`roles/storage.objectViewer`).
+
+---
+
+## Local Development & Testing
+
+Run the full test suite:
+
+```bash
+go test -race ./...
+```
+
+Run locally using a local directory and users file (no GCP required):
+
+```bash
+# Build both binaries
+go build -o bin/opds-admin ./cmd/opds-admin
+go build -o bin/opds-server ./cmd/opds-server
+
+# Create a local friend login and add an EPUB
+./bin/opds-admin --users-file ./local-data/users.json user add alice
+./bin/opds-admin --local-dir ./local-data/library add ~/Books/my-book.epub
+
+# Start the server locally on :8080
+OPDS_LOCAL_DIR=./local-data/library \
+OPDS_USERS_FILE=./local-data/users.json \
+OPDS_TITLE="My Library" \
+./bin/opds-server
+
+# Test with curl
+curl -u alice http://localhost:8080/opds
+```
+
+---
+
+## Adding Books & Managing Friends (Production)
+
+Build or install `opds-admin` on your laptop and authenticate once with Application Default Credentials (no static JSON service account keys needed):
+
+```bash
+gcloud auth application-default login
+go build -o bin/opds-admin ./cmd/opds-admin
+```
+
+Set your project and bucket in your shell profile (or pass `--project` / `--bucket` on each command):
+
+```bash
+export OPDS_PROJECT="your-gcp-project-id"
+export OPDS_BUCKET="your-gcp-project-id-opds-library"
+```
+
+### Managing Books
+
+```bash
+# Add one or more EPUB files (extracts metadata and cover art automatically)
+./bin/opds-admin add ~/Books/dune.epub
+./bin/opds-admin add ~/Downloads/*.epub
+
+# Override messy EPUB metadata on add
+./bin/opds-admin add ~/Books/book.epub \
+  --title "Dune" \
+  --author "Frank Herbert" \
+  --series "Dune Chronicles" \
+  --series-index 1 \
+  --tags "Sci-Fi,Classic"
+
+# List, edit, or remove books
+./bin/opds-admin list
+./bin/opds-admin edit <book-id> --title "Updated Title" --tags "Sci-Fi"
+./bin/opds-admin remove <book-id>
+
+# Disaster recovery: rebuild catalog.json from all EPUBs in GCS
+./bin/opds-admin rebuild-index
+```
+
+### Managing Friend Logins
+
+Friend credentials are stored as Argon2id hashes in Google Cloud Secret Manager (`opds-users`). Older enabled secret versions are automatically destroyed on update so active version count stays at 1 (inside the free tier).
+
+```bash
+# Add or update a friend's password (prompts interactively without echoing)
+./bin/opds-admin user add alice
+
+# List configured usernames
+./bin/opds-admin user list
+
+# Revoke a friend's access
+./bin/opds-admin user remove alice
+```
+
+> **Note**: Cloud Run mounts `opds-users:latest` when an instance starts (and whenever `opds-server` reloads a mounted secret volume). To force immediate propagation across any warm instance after revoking a friend, redeploy or trigger a new revision via `./deploy/deploy.sh`.
+
+---
+
+## Deploying to Google Cloud
+
+1. **One-time GCP resource setup** (private GCS bucket, least-privilege service account, Secret Manager secret, and scoped IAM bindings):
+
+   ```bash
+   PROJECT_ID="your-gcp-project-id" REGION="us-east1" ./deploy/setup-gcp.sh
+   ```
+
+2. **Add at least one friend login**:
+
+   ```bash
+   ./bin/opds-admin --project "your-gcp-project-id" user add alice
+   ```
+
+3. **Build and deploy Cloud Run**:
+
+   ```bash
+   PROJECT_ID="your-gcp-project-id" REGION="us-east1" ./deploy/deploy.sh
+   ```
+
+4. **Map a free `.cloud.run` domain** (optional, $0/month):
+
+   ```bash
+   gcloud alpha run domain-mappings create \
+     --service=opds-server \
+     --domain=<your-subdomain>.cloud.run \
+     --project="your-gcp-project-id" \
+     --region="us-east1" \
+     --quiet
+   ```
+
+---
+
+## Connecting E-Reader Apps
+
+Give each friend:
+- **Catalog URL**: `https://<your-subdomain>.cloud.run/opds`
+- **Username & Password**: Their personal account created with `opds-admin user add <name>`
+
+Tested OPDS 1.2 reader setup:
+- **KOReader**: Search → OPDS catalog → `+` → Enter catalog URL, username, and password.
+- **Moon+ Reader**: Net Library → Add New Catalog → Enter catalog URL and login.
+- **Cantook (Aldiko) / Thorium / PocketBook / Panels / FBReader**: Add OPDS catalog using the `/opds` URL and Basic Auth credentials.

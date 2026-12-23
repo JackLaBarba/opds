@@ -1,0 +1,474 @@
+package opds
+
+import (
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/JackLaBarba/opds/internal/auth"
+	"github.com/JackLaBarba/opds/internal/catalog"
+	"github.com/JackLaBarba/opds/internal/storage"
+)
+
+// ServerConfig configures the OPDS HTTP server.
+type ServerConfig struct {
+	Title         string
+	PageSize      int
+	Store         storage.Store
+	CatalogCache  *catalog.Cache
+	Authenticator *auth.Authenticator
+	Logger        *slog.Logger
+}
+
+// Server serves OPDS 1.2 Atom XML feeds, covers, and streamed EPUB downloads.
+type Server struct {
+	title    string
+	pageSize int
+	store    storage.Store
+	cache    *catalog.Cache
+	auth     *auth.Authenticator
+	logger   *slog.Logger
+	handler  http.Handler
+}
+
+// NewServer builds the HTTP handler with security headers, public health/robots routes,
+// and Basic Auth-protected OPDS routes.
+func NewServer(cfg ServerConfig) *Server {
+	if cfg.Title == "" {
+		cfg.Title = "OPDS Library"
+	}
+	if cfg.PageSize <= 0 {
+		cfg.PageSize = 50
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+
+	s := &Server{
+		title:    cfg.Title,
+		pageSize: cfg.PageSize,
+		store:    cfg.Store,
+		cache:    cfg.CatalogCache,
+		auth:     cfg.Authenticator,
+		logger:   cfg.Logger,
+	}
+
+	protected := http.NewServeMux()
+	// Root redirects to /opds in v1; future HTML view can mount here without changing /opds/*.
+	protected.HandleFunc("GET /{$}", s.handleRootRedirect)
+	protected.HandleFunc("GET /opds", s.handleRootFeed)
+	protected.HandleFunc("GET /opds/{$}", s.handleRootFeed)
+	protected.HandleFunc("GET /opds/all", s.handleAllBooks)
+	protected.HandleFunc("GET /opds/recent", s.handleRecentBooks)
+	protected.HandleFunc("GET /opds/authors", s.handleAuthors)
+	protected.HandleFunc("GET /opds/authors/{slug}", s.handleAuthorBooks)
+	protected.HandleFunc("GET /opds/series", s.handleSeries)
+	protected.HandleFunc("GET /opds/series/{slug}", s.handleSeriesBooks)
+	protected.HandleFunc("GET /opds/tags", s.handleTags)
+	protected.HandleFunc("GET /opds/tags/{slug}", s.handleTagBooks)
+	protected.HandleFunc("GET /opds/opensearch.xml", s.handleOpenSearch)
+	protected.HandleFunc("GET /opds/search", s.handleSearch)
+	protected.HandleFunc("GET /opds/books/{id}/download", s.handleDownload)
+	protected.HandleFunc("HEAD /opds/books/{id}/download", s.handleDownload)
+	protected.HandleFunc("GET /opds/books/{id}/cover", s.handleCover(false))
+	protected.HandleFunc("HEAD /opds/books/{id}/cover", s.handleCover(false))
+	protected.HandleFunc("GET /opds/books/{id}/thumbnail", s.handleCover(true))
+	protected.HandleFunc("HEAD /opds/books/{id}/thumbnail", s.handleCover(true))
+
+	var authedHandler http.Handler = protected
+	if cfg.Authenticator != nil {
+		authedHandler = cfg.Authenticator.Middleware(protected)
+	}
+
+	root := http.NewServeMux()
+	root.HandleFunc("GET /healthz", s.handleHealthz)
+	root.HandleFunc("GET /robots.txt", s.handleRobots)
+	root.Handle("/", authedHandler)
+
+	s.handler = securityHeaders(root)
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.handler.ServeHTTP(w, r)
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("ok\n"))
+}
+
+func (s *Server) handleRobots(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("User-agent: *\nDisallow: /\n"))
+}
+
+func (s *Server) handleRootRedirect(w http.ResponseWriter, r *http.Request) {
+	http.Redirect(w, r, "/opds", http.StatusFound)
+}
+
+func (s *Server) loadCatalog(w http.ResponseWriter, r *http.Request) (*catalog.Catalog, bool) {
+	cat, err := s.cache.Get(r.Context())
+	if err != nil {
+		s.logger.Error("load catalog failed", "err", err)
+		http.Error(w, "Catalog temporarily unavailable", http.StatusInternalServerError)
+		return nil, false
+	}
+	return cat, true
+}
+
+func (s *Server) handleRootFeed(w http.ResponseWriter, r *http.Request) {
+	cat, ok := s.loadCatalog(w, r)
+	if !ok {
+		return
+	}
+	writeXML(w, MimeNavigation, BuildRootFeed(s.title, cat))
+}
+
+func (s *Server) handleAllBooks(w http.ResponseWriter, r *http.Request) {
+	cat, ok := s.loadCatalog(w, r)
+	if !ok {
+		return
+	}
+	feed := BuildAcquisitionFeed("urn:opds:all", "All Books", "/opds/all", nil, cat.AllSorted(), parsePage(r), s.pageSize, cat.UpdatedAt)
+	writeXML(w, MimeAcquisition, feed)
+}
+
+func (s *Server) handleRecentBooks(w http.ResponseWriter, r *http.Request) {
+	cat, ok := s.loadCatalog(w, r)
+	if !ok {
+		return
+	}
+	feed := BuildAcquisitionFeed("urn:opds:recent", "Recently Added", "/opds/recent", nil, cat.Recent(), parsePage(r), s.pageSize, cat.UpdatedAt)
+	writeXML(w, MimeAcquisition, feed)
+}
+
+func (s *Server) handleAuthors(w http.ResponseWriter, r *http.Request) {
+	cat, ok := s.loadCatalog(w, r)
+	if !ok {
+		return
+	}
+	feed := BuildGroupNavFeed("urn:opds:authors", "Authors", "/opds/authors", "/opds/authors", cat.Authors(), cat.UpdatedAt)
+	writeXML(w, MimeNavigation, feed)
+}
+
+func (s *Server) handleAuthorBooks(w http.ResponseWriter, r *http.Request) {
+	cat, ok := s.loadCatalog(w, r)
+	if !ok {
+		return
+	}
+	slug := r.PathValue("slug")
+	name, books := cat.BooksByAuthorSlug(slug)
+	if len(books) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	href := "/opds/authors/" + url.PathEscape(slug)
+	feed := BuildAcquisitionFeed("urn:opds:author:"+slug, name, href, nil, books, parsePage(r), s.pageSize, cat.UpdatedAt)
+	writeXML(w, MimeAcquisition, feed)
+}
+
+func (s *Server) handleSeries(w http.ResponseWriter, r *http.Request) {
+	cat, ok := s.loadCatalog(w, r)
+	if !ok {
+		return
+	}
+	feed := BuildGroupNavFeed("urn:opds:series", "Series", "/opds/series", "/opds/series", cat.SeriesList(), cat.UpdatedAt)
+	writeXML(w, MimeNavigation, feed)
+}
+
+func (s *Server) handleSeriesBooks(w http.ResponseWriter, r *http.Request) {
+	cat, ok := s.loadCatalog(w, r)
+	if !ok {
+		return
+	}
+	slug := r.PathValue("slug")
+	name, books := cat.BooksBySeriesSlug(slug)
+	if len(books) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	href := "/opds/series/" + url.PathEscape(slug)
+	feed := BuildAcquisitionFeed("urn:opds:series:"+slug, name, href, nil, books, parsePage(r), s.pageSize, cat.UpdatedAt)
+	writeXML(w, MimeAcquisition, feed)
+}
+
+func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
+	cat, ok := s.loadCatalog(w, r)
+	if !ok {
+		return
+	}
+	feed := BuildGroupNavFeed("urn:opds:tags", "Tags", "/opds/tags", "/opds/tags", cat.Tags(), cat.UpdatedAt)
+	writeXML(w, MimeNavigation, feed)
+}
+
+func (s *Server) handleTagBooks(w http.ResponseWriter, r *http.Request) {
+	cat, ok := s.loadCatalog(w, r)
+	if !ok {
+		return
+	}
+	slug := r.PathValue("slug")
+	name, books := cat.BooksByTagSlug(slug)
+	if len(books) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	href := "/opds/tags/" + url.PathEscape(slug)
+	feed := BuildAcquisitionFeed("urn:opds:tag:"+slug, name, href, nil, books, parsePage(r), s.pageSize, cat.UpdatedAt)
+	writeXML(w, MimeAcquisition, feed)
+}
+
+func (s *Server) handleOpenSearch(w http.ResponseWriter, _ *http.Request) {
+	writeXML(w, MimeOpenSearch, BuildOpenSearch(s.title))
+}
+
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	cat, ok := s.loadCatalog(w, r)
+	if !ok {
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	books := cat.Search(q)
+	qv := url.Values{}
+	if q != "" {
+		qv.Set("q", q)
+	}
+	title := "Search Results"
+	if q != "" {
+		title = fmt.Sprintf("Search: %s", q)
+	}
+	feed := BuildAcquisitionFeed("urn:opds:search:"+url.QueryEscape(q), title, "/opds/search", qv, books, parsePage(r), s.pageSize, cat.UpdatedAt)
+	writeXML(w, MimeAcquisition, feed)
+}
+
+func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
+	cat, ok := s.loadCatalog(w, r)
+	if !ok {
+		return
+	}
+	book, _ := cat.FindByID(r.PathValue("id"))
+	if book == nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	filename := book.File.Filename
+	if filename == "" {
+		filename = catalog.SafeFilename(book.Title, book.Authors)
+	}
+	mimeType := book.File.MimeType
+	if mimeType == "" {
+		mimeType = "application/epub+zip"
+	}
+	w.Header().Set("Content-Disposition", contentDisposition(filename))
+	w.Header().Set("Cache-Control", "private, no-store")
+	s.streamObject(w, r, book.File.Object, mimeType)
+}
+
+func (s *Server) handleCover(thumb bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cat, ok := s.loadCatalog(w, r)
+		if !ok {
+			return
+		}
+		book, _ := cat.FindByID(r.PathValue("id"))
+		if book == nil || book.Cover == nil {
+			http.NotFound(w, r)
+			return
+		}
+		key := book.Cover.FullObject
+		if thumb {
+			key = book.Cover.ThumbObject
+		}
+		mimeType := book.Cover.MimeType
+		if mimeType == "" {
+			mimeType = "image/jpeg"
+		}
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		s.streamObject(w, r, key, mimeType)
+	}
+}
+
+func (s *Server) streamObject(w http.ResponseWriter, r *http.Request, key, fallbackMime string) {
+	meta, err := s.store.ObjectMeta(r.Context(), key)
+	if errors.Is(err, storage.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		s.logger.Error("stat object failed", "key", key, "err", err)
+		http.Error(w, "Storage error", http.StatusInternalServerError)
+		return
+	}
+
+	ct := fallbackMime
+	if ct == "" {
+		ct = meta.ContentType
+	}
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+
+	if meta.ETag != "" {
+		w.Header().Set("ETag", meta.ETag)
+		if matchETag(r.Header.Get("If-None-Match"), meta.ETag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	if !meta.Updated.IsZero() {
+		w.Header().Set("Last-Modified", meta.Updated.UTC().Format(http.TimeFormat))
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Accept-Ranges", "bytes")
+
+	offset := int64(0)
+	length := meta.Size
+	statusCode := http.StatusOK
+
+	if rangeHdr := r.Header.Get("Range"); rangeHdr != "" && meta.Size > 0 {
+		start, end, ok := parseSingleRange(rangeHdr, meta.Size)
+		if !ok {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", meta.Size))
+			http.Error(w, "Requested Range Not Satisfiable", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		offset = start
+		length = end - start + 1
+		statusCode = http.StatusPartialContent
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, meta.Size))
+	}
+
+	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	if r.Method == http.MethodHead {
+		w.WriteHeader(statusCode)
+		return
+	}
+
+	rc, _, err := s.store.OpenObject(r.Context(), key, offset, length)
+	if errors.Is(err, storage.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		s.logger.Error("open object failed", "key", key, "err", err)
+		http.Error(w, "Storage error", http.StatusInternalServerError)
+		return
+	}
+	defer rc.Close()
+
+	w.WriteHeader(statusCode)
+	_, _ = io.Copy(w, rc)
+}
+
+func writeXML(w http.ResponseWriter, contentType string, v any) {
+	body, err := xml.MarshalIndent(v, "", "  ")
+	if err != nil {
+		http.Error(w, "XML serialization error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", contentType+"; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(xml.Header))
+	_, _ = w.Write(body)
+	_, _ = w.Write([]byte("\n"))
+}
+
+func parsePage(r *http.Request) int {
+	p, err := strconv.Atoi(r.URL.Query().Get("page"))
+	if err != nil || p < 1 {
+		return 1
+	}
+	return p
+}
+
+// parseSingleRange parses an RFC 7233 single byte range (bytes=start-end, bytes=start-, bytes=-suffix).
+func parseSingleRange(header string, size int64) (start, end int64, ok bool) {
+	if !strings.HasPrefix(header, "bytes=") {
+		return 0, 0, false
+	}
+	spec := strings.TrimSpace(strings.TrimPrefix(header, "bytes="))
+	if strings.Contains(spec, ",") {
+		return 0, 0, false
+	}
+	parts := strings.SplitN(spec, "-", 2)
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	sPart, ePart := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	if sPart == "" {
+		// Suffix byte range: bytes=-N
+		n, err := strconv.ParseInt(ePart, 10, 64)
+		if err != nil || n <= 0 {
+			return 0, 0, false
+		}
+		if n > size {
+			n = size
+		}
+		return size - n, size - 1, true
+	}
+	s, err := strconv.ParseInt(sPart, 10, 64)
+	if err != nil || s < 0 || s >= size {
+		return 0, 0, false
+	}
+	if ePart == "" {
+		return s, size - 1, true
+	}
+	e, err := strconv.ParseInt(ePart, 10, 64)
+	if err != nil || e < s {
+		return 0, 0, false
+	}
+	if e >= size {
+		e = size - 1
+	}
+	return s, e, true
+}
+
+func matchETag(ifNoneMatch, etag string) bool {
+	if ifNoneMatch == "" {
+		return false
+	}
+	if strings.TrimSpace(ifNoneMatch) == "*" {
+		return true
+	}
+	for _, part := range strings.Split(ifNoneMatch, ",") {
+		if strings.TrimSpace(part) == etag {
+			return true
+		}
+	}
+	return false
+}
+
+func contentDisposition(filename string) string {
+	ascii := make([]byte, 0, len(filename))
+	for i := 0; i < len(filename); i++ {
+		c := filename[i]
+		if c >= 32 && c < 127 && c != '"' && c != '\\' {
+			ascii = append(ascii, c)
+		} else {
+			ascii = append(ascii, '_')
+		}
+	}
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, string(ascii), url.PathEscape(filename))
+}

@@ -1,0 +1,16 @@
+# Built binaries
+/server
+/opds-server
+/opds-admin
+/bin/
+
+# Local development data & secrets
+/.env*
+/local-data/
+/secrets/
+*.local.json
+
+# OS / editor junk
+.DS_Store
+*.swp
+*~
