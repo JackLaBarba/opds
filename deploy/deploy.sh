@@ -14,6 +14,11 @@ SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 SECRET_NAME="${SECRET_NAME:-opds-users}"
 OPDS_TITLE="${OPDS_TITLE:-OPDS Library}"
 
+BILLING_PROJECT_ARGS=()
+if [[ -n "${CLOUDSDK_AUTH_ACCESS_TOKEN:-}${CLOUDSDK_AUTH_ACCESS_TOKEN_FILE:-}" ]]; then
+  BILLING_PROJECT_ARGS=(--billing-project="${PROJECT_ID}")
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
@@ -24,6 +29,7 @@ trap 'rm -f "${REPO_ROOT}/server"' EXIT
 echo "==> Deploying ${SERVICE_NAME} to Cloud Run (${PROJECT_ID} / ${REGION})..."
 CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy "${SERVICE_NAME}" \
   --project="${PROJECT_ID}" \
+  "${BILLING_PROJECT_ARGS[@]}" \
   --source . \
   --no-build \
   --base-image=osonly24 \
@@ -42,6 +48,7 @@ CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy "${SERVICE_NAME}"
 
 SERVICE_URL=$(gcloud run services describe "${SERVICE_NAME}" \
   --project="${PROJECT_ID}" \
+  "${BILLING_PROJECT_ARGS[@]}" \
   --region="${REGION}" \
   --format="value(status.url)" \
   --quiet)

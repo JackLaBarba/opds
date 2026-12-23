@@ -12,6 +12,11 @@ SA_NAME="${SA_NAME:-opds-server-sa}"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 SECRET_NAME="${SECRET_NAME:-opds-users}"
 
+BILLING_PROJECT_ARGS=()
+if [[ -n "${CLOUDSDK_AUTH_ACCESS_TOKEN:-}${CLOUDSDK_AUTH_ACCESS_TOKEN_FILE:-}" ]]; then
+  BILLING_PROJECT_ARGS=(--billing-project="${PROJECT_ID}")
+fi
+
 echo "==> Enabling required APIs on ${PROJECT_ID}..."
 CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud services enable \
   run.googleapis.com \
@@ -22,9 +27,10 @@ CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud services enable \
   --quiet
 
 echo "==> Creating private GCS bucket gs://${BUCKET_NAME} in ${REGION}..."
-if ! gcloud storage buckets describe "gs://${BUCKET_NAME}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
+if ! gcloud storage buckets describe "gs://${BUCKET_NAME}" --project="${PROJECT_ID}" "${BILLING_PROJECT_ARGS[@]}" --quiet >/dev/null 2>&1; then
   CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud storage buckets create "gs://${BUCKET_NAME}" \
     --project="${PROJECT_ID}" \
+    "${BILLING_PROJECT_ARGS[@]}" \
     --location="${REGION}" \
     --default-storage-class=STANDARD \
     --uniform-bucket-level-access \
@@ -36,9 +42,10 @@ else
 fi
 
 echo "==> Creating least-privilege runtime service account ${SA_EMAIL}..."
-if ! gcloud iam service-accounts describe "${SA_EMAIL}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
+if ! gcloud iam service-accounts describe "${SA_EMAIL}" --project="${PROJECT_ID}" "${BILLING_PROJECT_ARGS[@]}" --quiet >/dev/null 2>&1; then
   CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud iam service-accounts create "${SA_NAME}" \
     --project="${PROJECT_ID}" \
+    "${BILLING_PROJECT_ARGS[@]}" \
     --display-name="OPDS Server Runtime Service Account" \
     --description="Read-only runtime identity for the OPDS Cloud Run service" \
     --quiet
@@ -49,14 +56,16 @@ fi
 echo "==> Granting read-only GCS bucket access (roles/storage.objectViewer)..."
 gcloud storage buckets add-iam-policy-binding "gs://${BUCKET_NAME}" \
   --project="${PROJECT_ID}" \
+  "${BILLING_PROJECT_ARGS[@]}" \
   --member="serviceAccount:${SA_EMAIL}" \
   --role="roles/storage.objectViewer" \
   --quiet >/dev/null
 
 echo "==> Creating Secret Manager secret ${SECRET_NAME}..."
-if ! gcloud secrets describe "${SECRET_NAME}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
+if ! gcloud secrets describe "${SECRET_NAME}" --project="${PROJECT_ID}" "${BILLING_PROJECT_ARGS[@]}" --quiet >/dev/null 2>&1; then
   printf '{"version":1,"users":{}}\n' | gcloud secrets create "${SECRET_NAME}" \
     --project="${PROJECT_ID}" \
+    "${BILLING_PROJECT_ARGS[@]}" \
     --replication-policy=automatic \
     --data-file=- \
     --quiet
@@ -67,6 +76,7 @@ fi
 echo "==> Granting Secret Manager read access (roles/secretmanager.secretAccessor)..."
 gcloud secrets add-iam-policy-binding "${SECRET_NAME}" \
   --project="${PROJECT_ID}" \
+  "${BILLING_PROJECT_ARGS[@]}" \
   --member="serviceAccount:${SA_EMAIL}" \
   --role="roles/secretmanager.secretAccessor" \
   --quiet >/dev/null
