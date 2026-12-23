@@ -40,7 +40,7 @@ const (
 type Config struct {
 	Title            string
 	PageSize         int
-	PublicBaseURL    string // Optional canonical base URL (e.g. https://jacks-opds.cloud.run)
+	PublicBaseURL    string // Optional canonical base URL (e.g. https://my-library.cloud.run)
 	TrustedProxyHops int    // Mirrors auth.Config.TrustedProxyHops; gates X-Forwarded-Proto trust
 	CatalogCache     *catalog.Cache
 	Logger           *slog.Logger

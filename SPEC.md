@@ -1,5 +1,7 @@
 # OPDS Ebook Server on Google Cloud — Specification & Plan
 
+> **Note**: This document is the original architecture and implementation specification. See [README.md](README.md) and [SECURITY.md](SECURITY.md) for current usage and post-MVP additions (including the server-rendered HTML web catalog, Diceware passphrase generation, favicons, and Cloud Monitoring alerting).
+
 ## 1. Overview & Goals
 
 This project provides a **secure, low-cost, password-protected OPDS ebook server** hosted on **Google Cloud Platform (GCP)** for sharing a personal EPUB collection (a few hundred megabytes) with friends.

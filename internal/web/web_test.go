@@ -70,7 +70,7 @@ func setupTestServer(t *testing.T) (*opds.Server, *catalog.Book) {
 
 	cache := catalog.NewCache(store, storage.ErrNotFound, time.Second)
 	webHandler, err := web.NewHandler(web.Config{
-		Title:            "Jack's Library",
+		Title:            "My Library",
 		TrustedProxyHops: 1,
 		CatalogCache:     cache,
 	})
@@ -79,7 +79,7 @@ func setupTestServer(t *testing.T) (*opds.Server, *catalog.Book) {
 	}
 
 	srv := opds.NewServer(opds.ServerConfig{
-		Title:         "Jack's Library",
+		Title:         "My Library",
 		Store:         store,
 		CatalogCache:  cache,
 		Authenticator: authenticator,
@@ -112,7 +112,7 @@ func TestWebUIAuthCSPContentNegotiationAndXSS(t *testing.T) {
 
 	authedGet := func(path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.Host = "jacks-opds.cloud.run"
+		req.Host = "my-library.cloud.run"
 		req.Header.Set("Accept", "text/html,application/xhtml+xml")
 		req.Header.Set("X-Forwarded-Proto", "https")
 		req.SetBasicAuth("alice", "strong-web-password!")
@@ -140,7 +140,7 @@ func TestWebUIAuthCSPContentNegotiationAndXSS(t *testing.T) {
 	if strings.Contains(body, "<script>alert") {
 		t.Fatalf("XSS payload was not HTML-escaped in response")
 	}
-	if !strings.Contains(body, "https://jacks-opds.cloud.run/opds") {
+	if !strings.Contains(body, "https://my-library.cloud.run/opds") {
 		t.Fatalf("expected OPDS URL in footer disclosure")
 	}
 

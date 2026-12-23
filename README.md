@@ -6,16 +6,21 @@ See [SPEC.md](SPEC.md) for the full architecture, security model, and cost break
 
 ## Features
 
-- **Browser Web Catalog (`/`)**: Lightweight, zero-JavaScript, server-rendered HTML library interface (responsive cover grid, book detail pages, search, author/series/tag browsing, automatic dark mode, and direct EPUB downloads for laptops/phones).
+- **Browser Web Catalog (`/`)**: Lightweight, zero-JavaScript, server-rendered HTML library interface (responsive cover grid, book detail pages, search, author/series/tag browsing, automatic dark mode, SVG/ICO favicons, and direct EPUB downloads for laptops/phones).
 - **OPDS 1.2 Atom XML** feeds (`/opds`) compatible with CrossPoint, KOReader, Moon+ Reader, Cantook (Aldiko), Thorium, PocketBook, Panels, FBReader, Calibre, and more:
   - Root navigation (`/opds`), All Books (`/opds/all`), Recently Added (`/opds/recent`), Authors (`/opds/authors`), Series (`/opds/series`), Tags (`/opds/tags`), and OpenSearch (`/opds/opensearch.xml` + `/opds/search?q=...`).
   - Streaming EPUB downloads with `ETag` and HTTP `Range` support.
   - Pre-extracted JPEG covers and 300px thumbnails.
 - **Per-friend HTTP Basic Auth over HTTPS**:
-  - Passwords hashed with **Argon2id** and stored in **Google Cloud Secret Manager** (`opds-users`).
-  - Per-IP failed-login rate limiting (`429 Too Many Requests`), structured audit logging, and a short-TTL HMAC-keyed verified cache for fast thumbnail browsing.
+  - Passwords hashed with **Argon2id** and stored in **Google Cloud Secret Manager** (`opds-users`), with built-in interactive, typeable **EFF Diceware** (`--diceware`), and random (`--generate`) password options.
+  - Per-IP (IPv4 / IPv6 `/64`) failed-login rate limiting (`429 Too Many Requests`), structured audit logging, and a short-TTL HMAC-keyed verified cache for fast thumbnail browsing.
 - **Zero-redeploy updates**: Adding or removing books via `opds-admin` updates `catalog.json` in GCS; Cloud Run picks up changes automatically within ~30 seconds.
 - **Read-only public surface**: No public upload or admin HTTP endpoints. Cloud Run runs under a dedicated service account with strictly read-only bucket access (`roles/storage.objectViewer`).
+
+## Prerequisites
+
+- **Go** (`go.mod` targets Go 1.26+; required for building `opds-admin` and running tests)
+- **Google Cloud CLI (`gcloud`)** and a GCP project with billing enabled (only needed for cloud deployment; local dev works offline with zero GCP dependencies)
 
 ---
 
@@ -52,11 +57,12 @@ curl -u alice http://localhost:8080/opds
 
 ## Adding Books & Managing Friends (Production)
 
-Build or install `opds-admin` on your laptop and authenticate once with Application Default Credentials (no static JSON service account keys needed):
+Install `opds-admin` onto your `PATH` (or build into `bin/opds-admin`) and authenticate once with Application Default Credentials (no static JSON service account keys needed):
 
 ```bash
 gcloud auth application-default login
-go build -o bin/opds-admin ./cmd/opds-admin
+go install ./cmd/opds-admin
+# or: go build -o bin/opds-admin ./cmd/opds-admin
 ```
 
 Set your project and bucket in your shell profile (or pass `--project` / `--bucket` on each command):
@@ -162,17 +168,26 @@ Tested OPDS 1.2 reader setup:
 
 ---
 
-## Uptime Monitoring & Email Alerts (Optional, $0/month)
+## Monitoring & Email Alerts (Optional, $0/month)
 
-Google Cloud Monitoring includes **1,000,000 free uptime check executions/month**. You can create a dedicated `prober` account (`opds-admin user add --generate prober`) and configure 15-minute HTTPS uptime checks (with `--validate-ssl=true`) across 3 North America regions (`usa-virginia`, `usa-iowa`, `usa-oregon`) for:
+Google Cloud Monitoring includes **1,000,000 free uptime check executions/month** and free alerting policies. Recommended free guardrails:
 
-- Unauthenticated `GET /opds` → `401` (verifies auth enforcement)
-- Authenticated `GET /opds` → `200` containing `/opds/opensearch.xml`
-- Authenticated `GET /opds/opensearch.xml` → `200` containing `/opds/search?q={searchTerms}`
-- Authenticated `GET /opds/search?q=a` → `200` containing `http://opds-spec.org/acquisition`
-- Authenticated `GET /opds/books/<book-id>/download` with `Range: bytes=0-3` → `206` containing `PK` (verifies GCS streaming & EPUB header in 4 bytes)
-- Authenticated `GET /opds/books/<book-id>/thumbnail` with `Range: bytes=0-15` → `206` (verifies cover delivery in 16 bytes)
-- Authenticated `GET /` → `200` containing `<!DOCTYPE html>` (verifies HTML web catalog)
+1. **Uptime Prober Checks** (15-minute HTTPS checks with `--validate-ssl=true` across 3 North America regions — `usa-virginia`, `usa-iowa`, `usa-oregon` — using a dedicated `prober` account):
+   - Unauthenticated `GET /opds` → `401` (verifies auth enforcement)
+   - Authenticated `GET /opds` → `200` containing `/opds/opensearch.xml`
+   - Authenticated `GET /opds/opensearch.xml` → `200` containing `/opds/search?q={searchTerms}`
+   - Authenticated `GET /opds/search?q=a` → `200` containing `http://opds-spec.org/acquisition`
+   - Authenticated `GET /opds/books/<book-id>/download` with `Range: bytes=0-3` → `206` containing `PK` (verifies GCS streaming & EPUB header in 4 bytes)
+   - Authenticated `GET /opds/books/<book-id>/thumbnail` with `Range: bytes=0-15` → `206` (verifies cover delivery in 16 bytes)
+   - Authenticated `GET /` → `200` containing `<!DOCTYPE html>` (verifies HTML web catalog)
+   - Alert on `monitoring.googleapis.com/uptime_check/check_passed` (`REDUCE_COUNT_FALSE > 1`) so emails fire when 2+ regions fail simultaneously.
+2. **Cloud Run `5xx` Error Alert**: Alert when `run.googleapis.com/request_count` (`response_code_class="5xx"`) on `opds-server` is `> 0` over 5 minutes.
+3. **Auth-Failure / Lockout Spike Alert**: Create a log-based counter metric on `opds-server` matching `jsonPayload.msg="authentication failed"`, `jsonPayload.msg="authentication rejected: malformed credentials"`, or `httpRequest.status=429`, and alert when count `> 15` in 10 minutes.
+4. **GCP Billing Budget Alert**: Set a small monthly budget alert (e.g., $2/month) alongside Cloud Run's `--max-instances=2` cap.
 
-Attach an email notification channel and an alerting policy on `monitoring.googleapis.com/uptime_check/check_passed` (`REDUCE_COUNT_FALSE > 1`) to receive email alerts whenever 2 or more regions fail simultaneously.
+---
 
+## License & Attributions
+
+- Released under the [MIT License](LICENSE).
+- The embedded Diceware wordlist ([`internal/auth/eff_short_wordlist.txt`](internal/auth/eff_short_wordlist.txt)) is the **EFF Short Wordlist #1** by the Electronic Frontier Foundation, licensed under [CC-BY-3.0](https://creativecommons.org/licenses/by/3.0/).
