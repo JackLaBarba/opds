@@ -210,4 +210,58 @@ func TestWebUIAuthCSPContentNegotiationAndXSS(t *testing.T) {
 	if r := authedGet("/books/does-not-exist"); r.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown book, got %d", r.Code)
 	}
+
+	// 9. Rendered HTML links to both SVG and ICO favicons.
+	if !strings.Contains(body, `href="/favicon.svg"`) || !strings.Contains(body, `href="/favicon.ico"`) {
+		t.Fatalf("expected favicon link tags in HTML layout")
+	}
 }
+
+func TestFaviconPublicRoutes(t *testing.T) {
+	srv, _ := setupTestServer(t)
+
+	for _, tc := range []struct {
+		path string
+		ct   string
+	}{
+		{"/favicon.svg", "image/svg+xml"},
+		{"/favicon.ico", "image/x-icon"},
+	} {
+		// Favicons are intentionally unauthenticated so browsers don't generate 401 noise.
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("unauthenticated GET %s = %d, want 200", tc.path, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != tc.ct {
+			t.Fatalf("GET %s Content-Type = %q, want %q", tc.path, ct, tc.ct)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "public, max-age=86400" {
+			t.Fatalf("GET %s Cache-Control = %q", tc.path, cc)
+		}
+		if rec.Body.Len() == 0 {
+			t.Fatalf("GET %s returned empty body", tc.path)
+		}
+
+		// Conditional GET with weak ETag returns 304 Not Modified.
+		etag := rec.Header().Get("ETag")
+		if etag == "" {
+			t.Fatalf("GET %s missing ETag", tc.path)
+		}
+		req304 := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req304.Header.Set("If-None-Match", "W/"+etag)
+		rec304 := httptest.NewRecorder()
+		srv.ServeHTTP(rec304, req304)
+		if rec304.Code != http.StatusNotModified {
+			t.Fatalf("conditional GET %s = %d, want 304", tc.path, rec304.Code)
+		}
+
+		// HEAD returns Content-Length with empty body.
+		recHead := httptest.NewRecorder()
+		srv.ServeHTTP(recHead, httptest.NewRequest(http.MethodHead, tc.path, nil))
+		if recHead.Code != http.StatusOK || recHead.Header().Get("Content-Length") == "" || recHead.Body.Len() != 0 {
+			t.Fatalf("HEAD %s = %d cl=%q body=%d", tc.path, recHead.Code, recHead.Header().Get("Content-Length"), recHead.Body.Len())
+		}
+	}
+}
+

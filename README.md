@@ -95,11 +95,15 @@ export OPDS_BUCKET="your-gcp-project-id-opds-library"
 Friend credentials require at least 12 characters and are stored as Argon2id hashes in Google Cloud Secret Manager (`opds-users`). Older enabled secret versions are automatically destroyed on update so active version count stays at 1 (inside the free tier).
 
 ```bash
-# Add a friend with a strong randomly generated 20-character password (recommended)
-./bin/opds-admin user add --generate alice
+# Add a friend with a typeable 5-word Diceware passphrase (great for e-reader keyboards)
+./bin/opds-admin user add --diceware alice
+# (optional: customize word count with --words 4..12, default 5)
 
-# Or prompt interactively without echoing
+# Or type a custom password interactively without echoing (min 12 chars)
 ./bin/opds-admin user add alice
+
+# Or generate a random 20-character alphanumeric password
+./bin/opds-admin user add --generate alice
 
 # List configured usernames
 ./bin/opds-admin user list

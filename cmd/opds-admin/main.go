@@ -366,9 +366,13 @@ func runUser(ctx context.Context, cfg globalConfig, args []string) error {
 		var (
 			passwordStdin bool
 			generate      bool
+			diceware      bool
+			words         int
 		)
 		fs.BoolVar(&passwordStdin, "password-stdin", false, "Read password from stdin instead of prompting interactively")
-		fs.BoolVar(&generate, "generate", false, "Generate a strong random 20-character password and print it once")
+		fs.BoolVar(&generate, "generate", false, "Generate a random 20-character alphanumeric password and print it once")
+		fs.BoolVar(&diceware, "diceware", false, "Generate a typeable Diceware passphrase (e.g. acorn-maple-river-cloud-tiger) and print it once")
+		fs.IntVar(&words, "words", auth.DefaultDicewareWords, "Number of words for --diceware (4-12)")
 		if err := parseInterspersedFlags(fs, rest); err != nil {
 			return err
 		}
@@ -377,13 +381,30 @@ func runUser(ctx context.Context, cfg globalConfig, args []string) error {
 		}
 		username := fs.Arg(0)
 
+		modeCount := 0
+		if passwordStdin {
+			modeCount++
+		}
+		if generate {
+			modeCount++
+		}
+		if diceware {
+			modeCount++
+		}
+		if modeCount > 1 {
+			return errors.New("specify at most one of --diceware, --generate, or --password-stdin")
+		}
+
 		var (
 			password string
 			err      error
 		)
-		if generate {
+		switch {
+		case diceware:
+			password, err = auth.GenerateDiceware(words)
+		case generate:
 			password, err = auth.GeneratePassword(20)
-		} else {
+		default:
 			password, err = readPassword(username, passwordStdin)
 		}
 		if err != nil {
@@ -402,7 +423,7 @@ func runUser(ctx context.Context, cfg globalConfig, args []string) error {
 			return err
 		}
 		fmt.Printf("SAVED user %q.\n", username)
-		if generate {
+		if diceware || generate {
 			fmt.Printf("Generated password (shown once): %s\n", password)
 		}
 		return nil
@@ -526,7 +547,7 @@ func readPassword(username string, fromStdin bool) (string, error) {
 	}
 	fd := int(os.Stdin.Fd())
 	if !term.IsTerminal(fd) {
-		return "", errors.New("stdin is not a terminal; pass --password-stdin or --generate")
+		return "", errors.New("stdin is not a terminal; pass --password-stdin, --diceware, or --generate")
 	}
 	fmt.Fprintf(os.Stderr, "Password for %s (min %d chars): ", username, auth.MinPasswordLength)
 	pw1, err := term.ReadPassword(fd)
@@ -582,7 +603,7 @@ Commands:
   edit <book-id>             Update metadata fields for a book
   remove <book-id>           Remove a book and its covers from storage
   rebuild-index              Rebuild catalog.json from all EPUBs in storage
-  user add <username>        Add or update a friend login (Argon2id hashed)
+  user add <username>        Add or update a friend login (interactive, --diceware, or --generate)
   user list                  List configured friend usernames
   user remove <username>     Revoke a friend login
 

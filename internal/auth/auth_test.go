@@ -268,3 +268,72 @@ func TestNonIPForwardedFallbackAndDeadlineTimeout(t *testing.T) {
 		t.Fatalf("expected 408 on expired deadline, got %d", rec.Code)
 	}
 }
+
+func TestGenerateDiceware(t *testing.T) {
+	// Default (0) produces DefaultDicewareWords (5) hyphen-separated words from the EFF short wordlist.
+	p1, err := GenerateDiceware(0)
+	if err != nil {
+		t.Fatalf("GenerateDiceware(0): %v", err)
+	}
+	if err := ValidatePassword(p1); err != nil {
+		t.Fatalf("generated diceware %q failed ValidatePassword: %v", p1, err)
+	}
+	parts := splitHyphen(p1)
+	if len(parts) != DefaultDicewareWords {
+		t.Fatalf("expected %d words, got %d (%q)", DefaultDicewareWords, len(parts), p1)
+	}
+	wordSet := make(map[string]struct{}, 1296)
+	for _, w := range loadDicewareWords() {
+		wordSet[w] = struct{}{}
+	}
+	if len(wordSet) != 1296 {
+		t.Fatalf("expected 1296 unique EFF short words, got %d", len(wordSet))
+	}
+	for _, w := range parts {
+		if _, ok := wordSet[w]; !ok {
+			t.Fatalf("word %q not in embedded EFF short wordlist", w)
+		}
+	}
+
+	// Custom valid count (MinDicewareWords = 4) also passes ValidatePassword.
+	p4, err := GenerateDiceware(MinDicewareWords)
+	if err != nil {
+		t.Fatalf("GenerateDiceware(%d): %v", MinDicewareWords, err)
+	}
+	if err := ValidatePassword(p4); err != nil {
+		t.Fatalf("4-word diceware %q failed ValidatePassword: %v", p4, err)
+	}
+	if len(splitHyphen(p4)) != MinDicewareWords {
+		t.Fatalf("expected %d words, got %q", MinDicewareWords, p4)
+	}
+
+	// Consecutive calls should not return the exact same passphrase.
+	p2, err := GenerateDiceware(0)
+	if err != nil {
+		t.Fatalf("second GenerateDiceware(0): %v", err)
+	}
+	if p1 == p2 {
+		t.Fatalf("expected distinct passphrases across calls, both were %q", p1)
+	}
+
+	// Out-of-bounds word counts return errors.
+	for _, bad := range []int{-1, 1, 3, 13, 100} {
+		if _, err := GenerateDiceware(bad); err == nil {
+			t.Fatalf("expected error for wordCount=%d", bad)
+		}
+	}
+}
+
+func splitHyphen(s string) []string {
+	var out []string
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '-' {
+			out = append(out, s[start:i])
+			start = i + 1
+		}
+	}
+	out = append(out, s[start:])
+	return out
+}
+

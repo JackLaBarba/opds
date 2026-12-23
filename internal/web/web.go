@@ -25,6 +25,12 @@ var templateFS embed.FS
 //go:embed static/style.css
 var styleCSS []byte
 
+//go:embed static/favicon.svg
+var faviconSVG []byte
+
+//go:embed static/favicon.ico
+var faviconICO []byte
+
 const (
 	htmlCSP         = "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 	defaultPageSize = 48
@@ -49,10 +55,12 @@ type Handler struct {
 	cache            *catalog.Cache
 	logger           *slog.Logger
 
-	cssETag   string
-	booksTmpl *template.Template
-	groupTmpl *template.Template
-	bookTmpl  *template.Template
+	cssETag        string
+	faviconSVGETag string
+	faviconICOETag string
+	booksTmpl      *template.Template
+	groupTmpl      *template.Template
+	bookTmpl       *template.Template
 }
 
 // NewHandler compiles the embedded HTML templates and returns a ready Handler.
@@ -115,7 +123,6 @@ func NewHandler(cfg Config) (*Handler, error) {
 		return nil, fmt.Errorf("parse book template: %w", err)
 	}
 
-	sum := sha256.Sum256(styleCSS)
 	return &Handler{
 		title:            cfg.Title,
 		pageSize:         cfg.PageSize,
@@ -123,11 +130,26 @@ func NewHandler(cfg Config) (*Handler, error) {
 		trustedProxyHops: cfg.TrustedProxyHops,
 		cache:            cfg.CatalogCache,
 		logger:           cfg.Logger,
-		cssETag:          `"` + hex.EncodeToString(sum[:12]) + `"`,
+		cssETag:          weakHashETag(styleCSS),
+		faviconSVGETag:   weakHashETag(faviconSVG),
+		faviconICOETag:   weakHashETag(faviconICO),
 		booksTmpl:        booksTmpl,
 		groupTmpl:        groupTmpl,
 		bookTmpl:         bookTmpl,
 	}, nil
+}
+
+func weakHashETag(data []byte) string {
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:12]) + `"`
+}
+
+// RegisterPublic mounts unauthenticated static icons (zero library data) onto the root mux.
+func (h *Handler) RegisterPublic(mux *http.ServeMux) {
+	mux.HandleFunc("GET /favicon.svg", h.serveEmbeddedAsset(faviconSVG, "image/svg+xml", "public, max-age=86400", h.faviconSVGETag))
+	mux.HandleFunc("HEAD /favicon.svg", h.serveEmbeddedAsset(faviconSVG, "image/svg+xml", "public, max-age=86400", h.faviconSVGETag))
+	mux.HandleFunc("GET /favicon.ico", h.serveEmbeddedAsset(faviconICO, "image/x-icon", "public, max-age=86400", h.faviconICOETag))
+	mux.HandleFunc("HEAD /favicon.ico", h.serveEmbeddedAsset(faviconICO, "image/x-icon", "public, max-age=86400", h.faviconICOETag))
 }
 
 // Register mounts all HTML browsing routes onto mux (expected to be wrapped in HTTP Basic Auth).
@@ -142,8 +164,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /tags/{slug}", h.handleTagBooks)
 	mux.HandleFunc("GET /search", h.handleSearch)
 	mux.HandleFunc("GET /books/{id}", h.handleBookDetail)
-	mux.HandleFunc("GET /static/style.css", h.handleStyleCSS)
-	mux.HandleFunc("HEAD /static/style.css", h.handleStyleCSS)
+	mux.HandleFunc("GET /static/style.css", h.serveEmbeddedAsset(styleCSS, "text/css; charset=utf-8", "private, max-age=3600", h.cssETag))
+	mux.HandleFunc("HEAD /static/style.css", h.serveEmbeddedAsset(styleCSS, "text/css; charset=utf-8", "private, max-age=3600", h.cssETag))
 }
 
 type basePageData struct {
@@ -350,18 +372,20 @@ func (h *Handler) handleBookDetail(w http.ResponseWriter, r *http.Request) {
 	h.render(w, r, h.bookTmpl, data)
 }
 
-func (h *Handler) handleStyleCSS(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	w.Header().Set("Cache-Control", "private, max-age=3600")
-	w.Header().Set("ETag", h.cssETag)
-	if matchWeakIfNoneMatch(r.Header.Values("If-None-Match"), h.cssETag) {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(styleCSS)))
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(styleCSS)
+func (h *Handler) serveEmbeddedAsset(data []byte, contentType, cacheControl, etag string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", cacheControl)
+		w.Header().Set("ETag", etag)
+		if matchWeakIfNoneMatch(r.Header.Values("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(data)
+		}
 	}
 }
 

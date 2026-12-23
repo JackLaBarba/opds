@@ -98,6 +98,9 @@ func NewServer(cfg ServerConfig) *Server {
 	root := http.NewServeMux()
 	root.HandleFunc("GET /healthz", s.handleHealthz)
 	root.HandleFunc("GET /robots.txt", s.handleRobots)
+	if pub, ok := cfg.WebHandler.(interface{ RegisterPublic(*http.ServeMux) }); ok {
+		pub.RegisterPublic(root)
+	}
 	root.Handle("/", authedHandler)
 
 	s.handler = securityHeaders(root)

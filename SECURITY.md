@@ -10,8 +10,8 @@ This OPDS server is designed for hosting a private ebook collection shared with 
   - `roles/secretmanager.secretAccessor` on the single `opds-users` secret.
 - **Private Storage**: The GCS library bucket enforces Uniform Bucket-Level Access (UBLA), Public Access Prevention, and 7-day soft-delete retention.
 - **Authentication & Credential Hygiene**:
-  - All OPDS endpoints (`/`, `/opds/*`) require HTTP Basic Auth over HTTPS (TLS terminated by Cloud Run). Only `/healthz` and `/robots.txt` are public.
-  - Per-friend passwords require at least 12 characters (`opds-admin user add --generate <user>` generates a 20-character high-entropy password via `crypto/rand`) and are hashed with **Argon2id** (`m=32 MiB, t=3, p=1`, 16-byte random salt, 32-byte key).
+  - All catalog and OPDS endpoints (`/`, `/books/*`, `/opds/*`, `/static/*`) require HTTP Basic Auth over HTTPS (TLS terminated by Cloud Run). Only `/healthz`, `/robots.txt`, `/favicon.svg`, and `/favicon.ico` (static non-sensitive assets) are public.
+  - Per-friend passwords require at least 12 characters (`opds-admin user add --diceware <user>` generates a 5-word EFF Short Wordlist passphrase via `crypto/rand`; `--generate` generates a 20-character alphanumeric password; omitting both prompts interactively for a custom password) and are hashed with **Argon2id** (`m=32 MiB, t=3, p=1`, 16-byte random salt, 32-byte key).
   - Plaintext passwords are never stored in Git, GCS, environment variables, logs, or server RAM. Burst thumbnail requests use a short-TTL (5-minute) verified cache keyed by an ephemeral-key HMAC-SHA256 digest of `(len(username), username, password)`.
   - Unknown usernames execute a constant-time dummy Argon2id check to prevent timing enumeration.
   - Bounded per-IP (IPv4 address / IPv6 `/64` prefix) failure rate limiting, per-IP in-flight concurrency caps, and context-aware Argon2id semaphore timeouts protect the `256Mi` Cloud Run container against DoS.
