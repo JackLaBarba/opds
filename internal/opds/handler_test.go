@@ -66,7 +66,7 @@ func TestOPDSServerEndToEnd(t *testing.T) {
 		t.Fatalf("AddBook: %v", err)
 	}
 
-	hash, err := auth.HashPassword("friend-pass")
+	hash, err := auth.HashPassword("friend-strong-pass!")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,8 +91,8 @@ func TestOPDSServerEndToEnd(t *testing.T) {
 	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "ok" {
 		t.Fatalf("GET /healthz = %d %q", rec.Code, rec.Body.String())
 	}
-	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
-		t.Fatalf("missing security headers")
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("Content-Security-Policy") == "" {
+		t.Fatalf("missing security headers: %+v", rec.Header())
 	}
 
 	// 2. /opds and / require Basic Auth.
@@ -106,16 +106,16 @@ func TestOPDSServerEndToEnd(t *testing.T) {
 
 	authedGet := func(path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.SetBasicAuth("alice", "friend-pass")
+		req.SetBasicAuth("alice", "friend-strong-pass!")
 		r := httptest.NewRecorder()
 		srv.ServeHTTP(r, req)
 		return r
 	}
 
-	// 3. Authenticated / redirects to /opds.
+	// 3. Authenticated / redirects to /opds with private, no-store.
 	rec = authedGet("/")
-	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/opds" {
-		t.Fatalf("GET / = %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/opds" || rec.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("GET / = %d loc=%q cc=%q", rec.Code, rec.Header().Get("Location"), rec.Header().Get("Cache-Control"))
 	}
 
 	// 4. Root navigation feed parses as valid Atom XML with expected subsections.
@@ -166,7 +166,7 @@ func TestOPDSServerEndToEnd(t *testing.T) {
 		}
 		etag := rec.Header().Get("ETag")
 		req := httptest.NewRequest(http.MethodGet, p, nil)
-		req.SetBasicAuth("alice", "friend-pass")
+		req.SetBasicAuth("alice", "friend-strong-pass!")
 		req.Header.Set("If-None-Match", etag)
 		rec304 := httptest.NewRecorder()
 		srv.ServeHTTP(rec304, req)
@@ -183,11 +183,17 @@ func TestOPDSServerEndToEnd(t *testing.T) {
 	fullBytes := rec.Body.Bytes()
 
 	rangeReq := httptest.NewRequest(http.MethodGet, "/opds/books/"+book.ID+"/download", nil)
-	rangeReq.SetBasicAuth("alice", "friend-pass")
+	rangeReq.SetBasicAuth("alice", "friend-strong-pass!")
 	rangeReq.Header.Set("Range", "bytes=0-15")
 	rangeRec := httptest.NewRecorder()
 	srv.ServeHTTP(rangeRec, rangeReq)
 	if rangeRec.Code != http.StatusPartialContent || !bytes.Equal(rangeRec.Body.Bytes(), fullBytes[:16]) {
 		t.Fatalf("range download = %d len=%d", rangeRec.Code, rangeRec.Body.Len())
+	}
+
+	// 8. RFC 5987 strict escaping check on Content-Disposition.
+	cd := contentDisposition("O'Reilly (2026); test.epub")
+	if strings.Contains(cd, "UTF-8''O'Reilly") || strings.Contains(cd, "(") && strings.Contains(strings.Split(cd, "UTF-8''")[1], "(") {
+		t.Fatalf("expected RFC 5987 encoding of non-attr chars, got %q", cd)
 	}
 }

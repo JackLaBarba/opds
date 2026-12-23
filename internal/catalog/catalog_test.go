@@ -126,4 +126,30 @@ func TestCacheReloadsOnGenerationChange(t *testing.T) {
 	if err != nil || cat.Books[0].Title != "V2" || r.reads.Load() != 2 {
 		t.Fatalf("expected reload to V2 (2 reads), got %+v reads=%d err=%v", cat, r.reads.Load(), err)
 	}
+
+	// M-7: Cancelled caller context must not fail catalog retrieval.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	time.Sleep(20 * time.Millisecond)
+	cat, err = cache.Get(cancelledCtx)
+	if err != nil || cat.Books[0].Title != "V2" {
+		t.Fatalf("expected cache Get to succeed with cancelled caller ctx, got %+v err=%v", cat, err)
+	}
+}
+
+func TestSafeFilenameUTF8Truncation(t *testing.T) {
+	// L-5: Multi-byte runes must never be split into invalid UTF-8.
+	longJP := ""
+	for i := 0; i < 150; i++ {
+		longJP += "本"
+	}
+	fn := SafeFilename(longJP, nil)
+	if len([]rune(fn)) > 125 {
+		t.Fatalf("unexpectedly long filename: %d runes", len([]rune(fn)))
+	}
+	for _, r := range fn {
+		if r == '\uFFFD' {
+			t.Fatalf("filename contains invalid UTF-8 replacement rune: %q", fn)
+		}
+	}
 }

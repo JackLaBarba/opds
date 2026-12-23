@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/JackLaBarba/opds/internal/admin"
+	"github.com/JackLaBarba/opds/internal/auth"
 	"github.com/JackLaBarba/opds/internal/storage"
 )
 
@@ -147,7 +149,7 @@ func runAdd(ctx context.Context, cfg globalConfig, args []string) error {
 		Force:    force,
 	}
 	if seriesIndex != "" {
-		v, err := strconv.ParseFloat(seriesIndex, 64)
+		v, err := parseFiniteFlagFloat(seriesIndex)
 		if err != nil {
 			return fmt.Errorf("invalid --series-index %q: %w", seriesIndex, err)
 		}
@@ -266,7 +268,7 @@ func runEdit(ctx context.Context, cfg globalConfig, args []string) error {
 		opts.Series = &series
 	}
 	if setFlags["series-index"] {
-		v, err := strconv.ParseFloat(seriesIndex, 64)
+		v, err := parseFiniteFlagFloat(seriesIndex)
 		if err != nil {
 			return fmt.Errorf("invalid --series-index %q: %w", seriesIndex, err)
 		}
@@ -361,8 +363,12 @@ func runUser(ctx context.Context, cfg globalConfig, args []string) error {
 	case "add":
 		fs := flag.NewFlagSet("user add", flag.ContinueOnError)
 		bindGlobalFlags(fs, &cfg)
-		var passwordStdin bool
+		var (
+			passwordStdin bool
+			generate      bool
+		)
 		fs.BoolVar(&passwordStdin, "password-stdin", false, "Read password from stdin instead of prompting interactively")
+		fs.BoolVar(&generate, "generate", false, "Generate a strong random 20-character password and print it once")
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
@@ -371,8 +377,19 @@ func runUser(ctx context.Context, cfg globalConfig, args []string) error {
 		}
 		username := fs.Arg(0)
 
-		password, err := readPassword(username, passwordStdin)
+		var (
+			password string
+			err      error
+		)
+		if generate {
+			password, err = auth.GeneratePassword(20)
+		} else {
+			password, err = readPassword(username, passwordStdin)
+		}
 		if err != nil {
+			return err
+		}
+		if err := auth.ValidatePassword(password); err != nil {
 			return err
 		}
 		backend, err := openUsersBackend(ctx, cfg)
@@ -385,6 +402,9 @@ func runUser(ctx context.Context, cfg globalConfig, args []string) error {
 			return err
 		}
 		fmt.Printf("SAVED user %q.\n", username)
+		if generate {
+			fmt.Printf("Generated password (shown once): %s\n", password)
+		}
 		return nil
 
 	case "list":
@@ -440,6 +460,17 @@ func runUser(ctx context.Context, cfg globalConfig, args []string) error {
 	}
 }
 
+func parseFiniteFlagFloat(s string) (float64, error) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil {
+		return 0, err
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, errors.New("must be a finite number")
+	}
+	return v, nil
+}
+
 func readPassword(username string, fromStdin bool) (string, error) {
 	if fromStdin {
 		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
@@ -447,16 +478,16 @@ func readPassword(username string, fromStdin bool) (string, error) {
 			return "", err
 		}
 		pw := strings.TrimRight(line, "\r\n")
-		if pw == "" {
-			return "", errors.New("empty password on stdin")
+		if err := auth.ValidatePassword(pw); err != nil {
+			return "", err
 		}
 		return pw, nil
 	}
 	fd := int(os.Stdin.Fd())
 	if !term.IsTerminal(fd) {
-		return "", errors.New("stdin is not a terminal; pass --password-stdin to pipe a password")
+		return "", errors.New("stdin is not a terminal; pass --password-stdin or --generate")
 	}
-	fmt.Fprintf(os.Stderr, "Password for %s: ", username)
+	fmt.Fprintf(os.Stderr, "Password for %s (min %d chars): ", username, auth.MinPasswordLength)
 	pw1, err := term.ReadPassword(fd)
 	fmt.Fprintln(os.Stderr)
 	if err != nil {
@@ -471,8 +502,8 @@ func readPassword(username string, fromStdin bool) (string, error) {
 	if string(pw1) != string(pw2) {
 		return "", errors.New("passwords do not match")
 	}
-	if len(pw1) == 0 {
-		return "", errors.New("password must not be empty")
+	if err := auth.ValidatePassword(string(pw1)); err != nil {
+		return "", err
 	}
 	return string(pw1), nil
 }

@@ -14,6 +14,7 @@ import (
 	"image/jpeg"
 	_ "image/png"
 	"io"
+	"math"
 	"os"
 	"path"
 	"regexp"
@@ -27,10 +28,14 @@ import (
 )
 
 const (
-	maxXMLBytes   = 5 << 20  // 5 MiB guard for OPF / container XML
-	maxCoverBytes = 25 << 20 // 25 MiB guard for embedded cover image
-	maxFullHeight = 1200
-	maxThumbWidth = 300
+	maxXMLBytes    = 5 << 20    // 5 MiB guard for OPF / container XML
+	maxCoverBytes  = 25 << 20   // 25 MiB guard for compressed cover image
+	maxCoverDim    = 10000      // max decoded width or height in pixels
+	maxCoverPixels = 40_000_000 // 40 MP pixel flood guard before image.Decode
+	maxFullWidth   = 1200
+	maxFullHeight  = 1600
+	maxThumbWidth  = 300
+	maxThumbHeight = 450
 )
 
 // Metadata contains extracted EPUB bibliographic metadata and cover images.
@@ -499,7 +504,7 @@ func buildMetadata(pkg *opfPackage) *Metadata {
 			meta.Series = m.Value
 			if m.ID != "" {
 				if r := refines[m.ID]; r != nil {
-					if pos, err := strconv.ParseFloat(strings.TrimSpace(r["group-position"]), 64); err == nil {
+					if pos, err := parseFiniteFloat(r["group-position"]); err == nil {
 						meta.SeriesIndex = pos
 					}
 				}
@@ -513,7 +518,7 @@ func buildMetadata(pkg *opfPackage) *Metadata {
 			case "calibre:series":
 				meta.Series = m.Content
 			case "calibre:series_index":
-				if pos, err := strconv.ParseFloat(strings.TrimSpace(m.Content), 64); err == nil {
+				if pos, err := parseFiniteFloat(m.Content); err == nil {
 					meta.SeriesIndex = pos
 				}
 			}
@@ -521,6 +526,14 @@ func buildMetadata(pkg *opfPackage) *Metadata {
 	}
 
 	return meta
+}
+
+func parseFiniteFloat(s string) (float64, error) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, errors.New("invalid finite float")
+	}
+	return v, nil
 }
 
 var isbnDigitsRe = regexp.MustCompile(`[^0-9Xx]`)
@@ -588,13 +601,23 @@ func findCoverHref(pkg *opfPackage) string {
 }
 
 func normalizeCover(raw []byte) (fullJPEG []byte, thumbJPEG []byte, err error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return nil, nil, fmt.Errorf("inspect cover config: %w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > maxCoverDim || cfg.Height > maxCoverDim ||
+		int64(cfg.Width)*int64(cfg.Height) > maxCoverPixels {
+		return nil, nil, fmt.Errorf("cover dimensions %dx%d exceed safety limits", cfg.Width, cfg.Height)
+	}
+
 	src, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return nil, nil, err
 	}
 
-	fullImg := resizeToFit(src, 0, maxFullHeight)
-	thumbImg := resizeToFit(src, maxThumbWidth, 0)
+	fullImg := resizeToFit(src, maxFullWidth, maxFullHeight)
+	thumbImg := resizeToFit(src, maxThumbWidth, maxThumbHeight)
 
 	var fullBuf bytes.Buffer
 	if err := jpeg.Encode(&fullBuf, fullImg, &jpeg.Options{Quality: 88}); err != nil {

@@ -84,11 +84,16 @@ func (s *GCSStore) WriteCatalog(ctx context.Context, cat *catalog.Catalog, expec
 	} else {
 		cond.GenerationMatch = expectedGen
 	}
-	w := obj.If(cond).NewWriter(ctx)
+
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	w := obj.If(cond).NewWriter(wctx)
 	w.ContentType = "application/json"
 	w.CacheControl = "no-store"
 
 	if _, err := w.Write(data); err != nil {
+		cancel() // abort upload instead of committing partial data
 		_ = w.Close()
 		return 0, mapGCSError(err)
 	}
@@ -103,11 +108,18 @@ func (s *GCSStore) WriteCatalog(ctx context.Context, cat *catalog.Catalog, expec
 }
 
 func (s *GCSStore) PutObject(ctx context.Context, key string, r io.Reader, contentType string) error {
-	w := s.bucket.Object(key).NewWriter(ctx)
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	w := s.bucket.Object(key).NewWriter(wctx)
 	if contentType != "" {
 		w.ContentType = contentType
 	}
 	if _, err := io.Copy(w, r); err != nil {
+		cancel() // abort upload instead of committing partial data
 		_ = w.Close()
 		return err
 	}
@@ -115,6 +127,9 @@ func (s *GCSStore) PutObject(ctx context.Context, key string, r io.Reader, conte
 }
 
 func (s *GCSStore) ObjectMeta(ctx context.Context, key string) (ObjectMeta, error) {
+	if err := ValidateKey(key); err != nil {
+		return ObjectMeta{}, err
+	}
 	attrs, err := s.bucket.Object(key).Attrs(ctx)
 	if errors.Is(err, gcs.ErrObjectNotExist) {
 		return ObjectMeta{}, ErrNotFound
@@ -125,12 +140,15 @@ func (s *GCSStore) ObjectMeta(ctx context.Context, key string) (ObjectMeta, erro
 	return ObjectMeta{
 		Size:        attrs.Size,
 		ContentType: attrs.ContentType,
-		ETag:        `"` + attrs.Etag + `"`,
+		ETag:        fmt.Sprintf(`"%d"`, attrs.Generation),
 		Updated:     attrs.Updated.UTC(),
 	}, nil
 }
 
 func (s *GCSStore) OpenObject(ctx context.Context, key string, offset, length int64) (io.ReadCloser, ObjectMeta, error) {
+	if err := ValidateKey(key); err != nil {
+		return nil, ObjectMeta{}, err
+	}
 	obj := s.bucket.Object(key)
 	var (
 		r   *gcs.Reader
@@ -157,6 +175,9 @@ func (s *GCSStore) OpenObject(ctx context.Context, key string, offset, length in
 }
 
 func (s *GCSStore) DeleteObject(ctx context.Context, key string) error {
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
 	err := s.bucket.Object(key).Delete(ctx)
 	if errors.Is(err, gcs.ErrObjectNotExist) {
 		return nil

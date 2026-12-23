@@ -16,7 +16,10 @@ import (
 	"github.com/JackLaBarba/opds/internal/storage"
 )
 
-const maxCatalogRetries = 5
+const (
+	maxCatalogRetries   = 5
+	maxRebuildEPUBBytes = 500 << 20 // 500 MiB cap per EPUB during rebuild-index
+)
 
 // AddOptions specifies optional metadata overrides when adding an EPUB.
 type AddOptions struct {
@@ -81,9 +84,12 @@ func AddBook(ctx context.Context, store storage.Store, epubPath string, opts Add
 		fullKey := fmt.Sprintf("covers/%s/cover.jpg", book.ID)
 		thumbKey := fmt.Sprintf("covers/%s/thumb.jpg", book.ID)
 		if err := store.PutObject(ctx, fullKey, bytes.NewReader(meta.CoverJPEG), "image/jpeg"); err != nil {
+			_ = store.DeleteObject(ctx, book.File.Object)
 			return nil, false, fmt.Errorf("upload cover: %w", err)
 		}
 		if err := store.PutObject(ctx, thumbKey, bytes.NewReader(meta.ThumbJPEG), "image/jpeg"); err != nil {
+			_ = store.DeleteObject(ctx, book.File.Object)
+			_ = store.DeleteObject(ctx, fullKey)
 			return nil, false, fmt.Errorf("upload thumbnail: %w", err)
 		}
 		book.Cover = &catalog.CoverInfo{
@@ -236,30 +242,20 @@ func RebuildIndex(ctx context.Context, store storage.Store) (*catalog.Catalog, e
 		if !strings.HasSuffix(strings.ToLower(key), ".epub") {
 			continue
 		}
-		rc, _, err := store.OpenObject(ctx, key, 0, -1)
+		meta, err := parseStoredEPUB(ctx, store, key)
 		if err != nil {
-			return nil, fmt.Errorf("open %s: %w", key, err)
-		}
-		data, err := io.ReadAll(rc)
-		rc.Close()
-		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", key, err)
+			return nil, err
 		}
 
-		meta, err := epub.ParseBytes(data)
-		if err != nil {
-			return nil, fmt.Errorf("parse %s: %w", key, err)
-		}
-
-		// Preserve existing ID and AddedAt if present, or infer ID from books/<id>/...
+		// Preserve existing ID and AddedAt if present, or infer validated ID from books/<id>/...
 		id := ""
 		addedAt := time.Now().UTC()
-		if prev, ok := existingByObj[key]; ok {
+		if prev, ok := existingByObj[key]; ok && isValidBookID(prev.ID) {
 			id = prev.ID
 			addedAt = prev.AddedAt
 		} else {
 			parts := strings.Split(path.Clean(key), "/")
-			if len(parts) >= 3 && parts[0] == "books" && parts[1] != "" {
+			if len(parts) >= 3 && parts[0] == "books" && isValidBookID(parts[1]) {
 				id = parts[1]
 			} else {
 				id = catalog.NewID()
@@ -315,6 +311,52 @@ func RebuildIndex(ctx context.Context, store storage.Store) (*catalog.Catalog, e
 	return rebuilt, nil
 }
 
+func parseStoredEPUB(ctx context.Context, store storage.Store, key string) (*epub.Metadata, error) {
+	rc, _, err := store.OpenObject(ctx, key, 0, -1)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", key, err)
+	}
+	defer rc.Close()
+
+	tmp, err := os.CreateTemp("", "opds-rebuild-*.epub")
+	if err != nil {
+		return nil, fmt.Errorf("create temp file for %s: %w", key, err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+
+	n, err := io.Copy(tmp, io.LimitReader(rc, maxRebuildEPUBBytes+1))
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return nil, fmt.Errorf("download %s: %w", key, err)
+	}
+	if n > maxRebuildEPUBBytes {
+		return nil, fmt.Errorf("epub %s exceeds max rebuild size of %d bytes", key, maxRebuildEPUBBytes)
+	}
+
+	meta, err := epub.ParseFile(tmpPath)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", key, err)
+	}
+	return meta, nil
+}
+
+func isValidBookID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func buildBookFromMeta(meta *epub.Metadata, opts AddOptions) catalog.Book {
 	id := catalog.NewID()
 
@@ -354,12 +396,9 @@ func buildBookFromMeta(meta *epub.Metadata, opts AddOptions) catalog.Book {
 		lang = strings.TrimSpace(opts.Language)
 	}
 
-	slug := catalog.Slugify(title)
+	slug := catalog.TruncateRunes(catalog.Slugify(title), 80)
 	if slug == "" {
 		slug = "book"
-	}
-	if len(slug) > 80 {
-		slug = slug[:80]
 	}
 
 	return catalog.Book{

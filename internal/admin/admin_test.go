@@ -93,7 +93,14 @@ func TestLocalUsersBackendLifecycle(t *testing.T) {
 	ctx := context.Background()
 	backend := NewLocalUsersBackend(filepath.Join(t.TempDir(), "users.json"))
 
-	if err := AddOrUpdateUser(ctx, backend, "alice", "pass123"); err != nil {
+	if err := AddOrUpdateUser(ctx, backend, "alice\x00bad", "valid-password-123!"); err == nil {
+		t.Fatalf("expected error for username with NUL control char")
+	}
+	if err := AddOrUpdateUser(ctx, backend, "alice", "short"); err == nil {
+		t.Fatalf("expected error for short password")
+	}
+
+	if err := AddOrUpdateUser(ctx, backend, "alice", "strong-password-123!"); err != nil {
 		t.Fatalf("AddOrUpdateUser: %v", err)
 	}
 	users, err := ListUsers(ctx, backend)
@@ -105,7 +112,7 @@ func TestLocalUsersBackendLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ok, err := auth.VerifyPassword("pass123", uf.Users["alice"].Hash)
+	ok, err := auth.VerifyPassword("strong-password-123!", uf.Users["alice"].Hash)
 	if err != nil || !ok {
 		t.Fatalf("stored hash failed verification: ok=%v err=%v", ok, err)
 	}

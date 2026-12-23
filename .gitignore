@@ -4,11 +4,16 @@
 /opds-admin
 /bin/
 
-# Local development data & secrets
+# Local development data, books & secrets
 /.env*
 /local-data/
 /secrets/
+users.json
 *.local.json
+*credentials*.json
+*.key
+*.pem
+*.epub
 
 # OS / editor junk
 .DS_Store

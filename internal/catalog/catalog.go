@@ -306,12 +306,24 @@ func (c *Catalog) BooksByTagSlug(slug string) (string, []Book) {
 	return tagName, out
 }
 
+const (
+	MaxSearchQueryLen = 256
+	MaxSearchTerms    = 16
+)
+
 // Search matches books where every whitespace-separated term appears in title,
 // authors, series, tags, ISBN, or summary.
 func (c *Catalog) Search(query string) []Book {
-	terms := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	q := strings.TrimSpace(query)
+	if len(q) > MaxSearchQueryLen {
+		q = TruncateRunes(q, MaxSearchQueryLen)
+	}
+	terms := strings.Fields(strings.ToLower(q))
 	if len(terms) == 0 {
 		return nil
+	}
+	if len(terms) > MaxSearchTerms {
+		terms = terms[:MaxSearchTerms]
 	}
 	var out []Book
 	for _, b := range c.Books {
@@ -482,6 +494,21 @@ func Slugify(s string) string {
 	return strings.Trim(b.String(), "-")
 }
 
+// TruncateRunes truncates s to at most maxRunes Unicode code points without splitting UTF-8 sequences.
+func TruncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
 // SafeFilename builds a clean download filename like "Dune - Frank Herbert.epub".
 func SafeFilename(title string, authors []Author) string {
 	base := sanitizeFilenamePart(title)
@@ -494,8 +521,9 @@ func SafeFilename(title string, authors []Author) string {
 			base = base + " - " + authorPart
 		}
 	}
-	if len(base) > 120 {
-		base = strings.TrimSpace(base[:120])
+	base = strings.TrimSpace(TruncateRunes(base, 120))
+	if base == "" {
+		base = "book"
 	}
 	return base + ".epub"
 }

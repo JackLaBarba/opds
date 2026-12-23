@@ -3,7 +3,9 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/JackLaBarba/opds/internal/catalog"
@@ -16,7 +18,31 @@ var (
 	ErrNotFound = errors.New("object not found")
 	// ErrPreconditionFailed is returned when optimistic concurrency (If-Generation-Match) fails.
 	ErrPreconditionFailed = errors.New("precondition failed: concurrent modification")
+	// ErrInvalidKey is returned when an object key fails path-safety validation.
+	ErrInvalidKey = errors.New("invalid object key")
 )
+
+// ValidateKey rejects empty keys, leading/trailing slashes, backslashes, control characters,
+// and any path segment equal to "." or "..".
+func ValidateKey(key string) error {
+	if key == "" || len(key) > 512 {
+		return fmt.Errorf("%w: empty or too long", ErrInvalidKey)
+	}
+	if strings.HasPrefix(key, "/") || strings.HasSuffix(key, "/") || strings.ContainsRune(key, '\\') {
+		return fmt.Errorf("%w: %q", ErrInvalidKey, key)
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] < 0x20 || key[i] == 0x7f {
+			return fmt.Errorf("%w: control character in %q", ErrInvalidKey, key)
+		}
+	}
+	for _, seg := range strings.Split(key, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("%w: disallowed segment in %q", ErrInvalidKey, key)
+		}
+	}
+	return nil
+}
 
 // ObjectMeta describes metadata for a stored binary object.
 type ObjectMeta struct {

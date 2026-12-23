@@ -91,10 +91,13 @@ export OPDS_BUCKET="your-gcp-project-id-opds-library"
 
 ### Managing Friend Logins
 
-Friend credentials are stored as Argon2id hashes in Google Cloud Secret Manager (`opds-users`). Older enabled secret versions are automatically destroyed on update so active version count stays at 1 (inside the free tier).
+Friend credentials require at least 12 characters and are stored as Argon2id hashes in Google Cloud Secret Manager (`opds-users`). Older enabled secret versions are automatically destroyed on update so active version count stays at 1 (inside the free tier).
 
 ```bash
-# Add or update a friend's password (prompts interactively without echoing)
+# Add a friend with a strong randomly generated 20-character password (recommended)
+./bin/opds-admin user add --generate alice
+
+# Or prompt interactively without echoing
 ./bin/opds-admin user add alice
 
 # List configured usernames
@@ -104,7 +107,7 @@ Friend credentials are stored as Argon2id hashes in Google Cloud Secret Manager 
 ./bin/opds-admin user remove alice
 ```
 
-> **Note**: Cloud Run mounts `opds-users:latest` when an instance starts (and whenever `opds-server` reloads a mounted secret volume). To force immediate propagation across any warm instance after revoking a friend, redeploy or trigger a new revision via `./deploy/deploy.sh`.
+> **Note**: Cloud Run mounts `opds-users:latest` and `opds-server` checks the file digest every 30 seconds. To guarantee immediate revocation across any warm Cloud Run instance, run `./deploy/deploy.sh`. See [SECURITY.md](SECURITY.md) for the full security policy and [security review report](docs/security-review-2026-12-23.md).
 
 ---
 

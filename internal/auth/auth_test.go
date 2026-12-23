@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,7 +11,17 @@ import (
 	"time"
 )
 
-func TestHashAndVerifyPassword(t *testing.T) {
+func TestHashAndVerifyPasswordAndBounds(t *testing.T) {
+	// M-6: Weak passwords (< 12 chars) rejected.
+	if _, err := HashPassword("short"); err == nil {
+		t.Fatalf("expected error for short password")
+	}
+
+	gen, err := GeneratePassword(20)
+	if err != nil || len(gen) != 20 {
+		t.Fatalf("GeneratePassword = (%q, %v)", gen, err)
+	}
+
 	hash, err := HashPassword("correct-horse-battery-staple")
 	if err != nil {
 		t.Fatalf("HashPassword: %v", err)
@@ -18,30 +30,44 @@ func TestHashAndVerifyPassword(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("expected valid password to pass, got ok=%v err=%v", ok, err)
 	}
-	ok, err = VerifyPassword("wrong-password", hash)
+	ok, err = VerifyPassword("wrong-password-12345", hash)
 	if err != nil || ok {
 		t.Fatalf("expected wrong password to fail, got ok=%v err=%v", ok, err)
 	}
+
+	// L-1: Malformed or extreme Argon2id PHC strings rejected without panicking.
+	badHashes := []string{
+		"$argon2id$v=19$m=32768,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$",                 // empty hash
+		"$argon2id$v=19$m=32768,t=3,p=1$short$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", // short salt
+		"$argon2id$v=19$m=32768,t=99,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAA", // excessive iterations
+		"$argon2id$v=19$m=9999999,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAA", // excessive memory
+	}
+	for _, bh := range badHashes {
+		if ok, err := VerifyPassword("correct-horse-battery-staple", bh); err == nil || ok {
+			t.Fatalf("expected malformed hash %q to fail, got ok=%v err=%v", bh, ok, err)
+		}
+	}
 }
 
-func TestMiddlewareAuthCacheAndRateLimit(t *testing.T) {
-	hash, err := HashPassword("s3cret!")
+func TestMiddlewareAuthCacheRateLimitAndIPv6Bucketing(t *testing.T) {
+	hash, err := HashPassword("super-secret-pass1!")
 	if err != nil {
 		t.Fatalf("HashPassword: %v", err)
 	}
 	uf := NewUsersFile()
 	uf.Users["alice"] = UserEntry{Hash: hash, CreatedAt: time.Now().UTC()}
 
-	auth, err := NewAuthenticator(Config{
-		StaticUsers:   uf,
-		MaxFailures:   3,
-		FailureWindow: time.Minute,
+	a, err := NewAuthenticator(Config{
+		StaticUsers:      uf,
+		MaxFailures:      3,
+		FailureWindow:    time.Minute,
+		TrustedProxyHops: 1,
 	})
 	if err != nil {
 		t.Fatalf("NewAuthenticator: %v", err)
 	}
 
-	handler := auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := a.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("hello " + UsernameFromContext(r.Context())))
 	}))
@@ -59,7 +85,7 @@ func TestMiddlewareAuthCacheAndRateLimit(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		req = httptest.NewRequest(http.MethodGet, "/opds", nil)
 		req.RemoteAddr = "203.0.113.10:1234"
-		req.SetBasicAuth("alice", "s3cret!")
+		req.SetBasicAuth("alice", "super-secret-pass1!")
 		rec = httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK || rec.Body.String() != "hello alice" {
@@ -67,32 +93,96 @@ func TestMiddlewareAuthCacheAndRateLimit(t *testing.T) {
 		}
 	}
 
-	// 3. Repeated bad passwords -> 401 x3, then 429
-	for i := 0; i < 3; i++ {
+	// 3. H-1: Rotating IPv6 addresses in the same /64 share one rate-limit bucket!
+	for i := 1; i <= 3; i++ {
 		req = httptest.NewRequest(http.MethodGet, "/opds", nil)
-		req.RemoteAddr = "203.0.113.99:5555"
-		req.SetBasicAuth("alice", "wrong")
+		req.Header.Add("X-Forwarded-For", "198.51.100.1") // spoofed earlier header
+		req.Header.Add("X-Forwarded-For", fmt.Sprintf("2001:db8:abcd:1234::%d", i))
+		req.SetBasicAuth("alice", "wrong-password-12345")
 		rec = httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("bad attempt %d: expected 401, got %d", i, rec.Code)
+			t.Fatalf("ipv6 bad attempt %d: expected 401, got %d", i, rec.Code)
 		}
 	}
 	req = httptest.NewRequest(http.MethodGet, "/opds", nil)
-	req.RemoteAddr = "203.0.113.99:5555"
-	req.SetBasicAuth("alice", "s3cret!")
+	req.Header.Add("X-Forwarded-For", "2001:db8:abcd:1234::9999")
+	req.SetBasicAuth("alice", "super-secret-pass1!")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 after 3 failures, got %d", rec.Code)
+		t.Fatalf("expected 429 for 4th IPv6 address in same /64, got %d", rec.Code)
 	}
 }
 
-func TestReloadUsersFileRevokesCachedCredentials(t *testing.T) {
+func TestRateLimiterHardCapAndProxyTrust(t *testing.T) {
+	a, err := NewAuthenticator(Config{
+		StaticUsers:      NewUsersFile(),
+		TrustedProxyHops: 0, // local mode: must ignore X-Forwarded-For
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// M-5: With TrustedProxyHops=0, spoofed X-Forwarded-For is ignored.
+	req := httptest.NewRequest(http.MethodGet, "/opds", nil)
+	req.RemoteAddr = "192.0.2.5:8080"
+	req.Header.Set("X-Forwarded-For", "198.51.100.77")
+	if got := a.clientRateLimitKey(req); got != "192.0.2.5" {
+		t.Fatalf("expected RemoteAddr 192.0.2.5 when TrustedProxyHops=0, got %q", got)
+	}
+
+	// H-1: Map never grows beyond maxTrackedIPs under a flood of distinct IPs.
+	for i := 0; i < maxTrackedIPs+200; i++ {
+		a.recordFailure(fmt.Sprintf("10.%d.%d.%d", (i>>16)&0xff, (i>>8)&0xff, i&0xff))
+	}
+	a.failMu.Lock()
+	size := len(a.failures)
+	a.failMu.Unlock()
+	if size > maxTrackedIPs {
+		t.Fatalf("failures map size = %d, exceeds hard cap %d", size, maxTrackedIPs)
+	}
+}
+
+func TestHashSemaphoreTimeoutDoesNotBlockForever(t *testing.T) {
+	hash, err := HashPassword("super-secret-pass1!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uf := NewUsersFile()
+	uf.Users["alice"] = UserEntry{Hash: hash, CreatedAt: time.Now().UTC()}
+
+	a, err := NewAuthenticator(Config{
+		StaticUsers: uf,
+		HashTimeout: 30 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Saturate hashSem to simulate busy Argon2id workers.
+	a.hashSem <- struct{}{}
+	a.hashSem <- struct{}{}
+	defer func() { <-a.hashSem; <-a.hashSem }()
+
+	handler := a.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/opds", nil)
+	req.RemoteAddr = "203.0.113.50:1234"
+	req.SetBasicAuth("alice", "super-secret-pass1!")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when hashSem saturated, got %d", rec.Code)
+	}
+}
+
+func TestReloadUsersFileDetectsContentChangeEvenWithSameModTime(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "users.json")
 
-	hash, err := HashPassword("pw1")
+	hash, err := HashPassword("strong-password-bob!")
 	if err != nil {
 		t.Fatalf("HashPassword: %v", err)
 	}
@@ -102,6 +192,8 @@ func TestReloadUsersFileRevokesCachedCredentials(t *testing.T) {
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatalf("write users.json: %v", err)
 	}
+	fixedTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	_ = os.Chtimes(path, fixedTime, fixedTime)
 
 	a, err := NewAuthenticator(Config{
 		UsersFilePath:  path,
@@ -110,20 +202,34 @@ func TestReloadUsersFileRevokesCachedCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAuthenticator: %v", err)
 	}
-	if !a.verify("bob", "pw1") {
-		t.Fatalf("expected bob to authenticate")
+	ok, err := a.verify(context.Background(), "127.0.0.1", "bob", "strong-password-bob!")
+	if err != nil || !ok {
+		t.Fatalf("expected bob to authenticate, got ok=%v err=%v", ok, err)
 	}
 
-	// Revoke bob and bump mtime so reload detects change.
+	// H-3: Revoke bob while keeping the EXACT same ModTime (simulating Cloud Run secret volume).
 	time.Sleep(10 * time.Millisecond)
 	empty, _ := NewUsersFile().MarshalJSONIndent()
 	if err := os.WriteFile(path, empty, 0o600); err != nil {
 		t.Fatalf("overwrite users.json: %v", err)
 	}
-	future := time.Now().Add(2 * time.Second)
-	_ = os.Chtimes(path, future, future)
+	_ = os.Chtimes(path, fixedTime, fixedTime)
 
-	if a.verify("bob", "pw1") {
-		t.Fatalf("expected revoked user bob to be rejected after reload")
+	ok, err = a.verify(context.Background(), "127.0.0.1", "bob", "strong-password-bob!")
+	if err != nil || ok {
+		t.Fatalf("expected revoked user bob to be rejected despite identical ModTime, got ok=%v err=%v", ok, err)
+	}
+}
+
+func TestCredentialKeyUnambiguous(t *testing.T) {
+	a, err := NewAuthenticator(Config{StaticUsers: NewUsersFile()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// L-2: Length-prefixed key avoids boundary collisions around NUL bytes.
+	k1 := a.credentialKey("a\x00b", "c")
+	k2 := a.credentialKey("a", "b\x00c")
+	if k1 == k2 {
+		t.Fatalf("expected distinct credential keys for different username/password splits")
 	}
 }

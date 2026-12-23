@@ -1,13 +1,4 @@
-.gcloudignore
-.git/
-.gitignore
-.env*
-local-data/
-secrets/
-*.local.json
-opds-admin
-bin/
-deploy/
-SPEC.md
-README.md
-*_test.go
+# Ignore everything by default except the compiled server binary and Procfile.
+*
+!server
+!Procfile

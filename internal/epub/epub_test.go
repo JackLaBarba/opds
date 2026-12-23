@@ -126,8 +126,8 @@ func TestParseEPUB2WithCalibreSeriesAndCover(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode thumb jpeg: %v", err)
 	}
-	if thumbImg.Bounds().Dx() != maxThumbWidth {
-		t.Errorf("thumb width = %d, want %d", thumbImg.Bounds().Dx(), maxThumbWidth)
+	if thumbImg.Bounds().Dx() > maxThumbWidth || thumbImg.Bounds().Dy() > maxThumbHeight {
+		t.Errorf("thumb = %dx%d, want <= %dx%d", thumbImg.Bounds().Dx(), thumbImg.Bounds().Dy(), maxThumbWidth, maxThumbHeight)
 	}
 }
 
@@ -168,5 +168,62 @@ func TestParseEPUB3WithCollectionAndRefines(t *testing.T) {
 	}
 	if meta.SHA256 == "" || meta.SizeBytes != int64(len(epubBytes)) {
 		t.Errorf("hash/size mismatch: sha=%q size=%d", meta.SHA256, meta.SizeBytes)
+	}
+}
+
+func TestNormalizeCoverGuardsAgainstImageBombAndAspectRatio(t *testing.T) {
+	// H-2: Crafted PNG header declaring 50000x50000 dimensions (tiny payload) must be rejected
+	// by image.DecodeConfig before image.Decode allocates pixel memory.
+	pngHeader := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // PNG signature
+		0x00, 0x00, 0x00, 0x0d, // IHDR length = 13
+		'I', 'H', 'D', 'R',
+		0x00, 0x00, 0xc3, 0x50, // width = 50000
+		0x00, 0x00, 0xc3, 0x50, // height = 50000
+		0x08, 0x06, 0x00, 0x00, 0x00, // 8-bit RGBA
+		0x00, 0x00, 0x00, 0x00, // CRC (DecodeConfig reads dimensions from IHDR)
+	}
+	if _, _, err := normalizeCover(pngHeader); err == nil {
+		t.Fatalf("expected 50000x50000 PNG image bomb to be rejected")
+	}
+
+	// H-2: Extreme aspect ratio (2000x40) must be constrained on BOTH width and height.
+	widePNG := makeTestPNG(t, 2000, 40)
+	fullJPEG, thumbJPEG, err := normalizeCover(widePNG)
+	if err != nil {
+		t.Fatalf("normalizeCover(2000x40): %v", err)
+	}
+	fullImg, err := jpeg.Decode(bytes.NewReader(fullJPEG))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fullImg.Bounds().Dx() > maxFullWidth || fullImg.Bounds().Dy() > maxFullHeight {
+		t.Fatalf("full cover %dx%d exceeds %dx%d", fullImg.Bounds().Dx(), fullImg.Bounds().Dy(), maxFullWidth, maxFullHeight)
+	}
+	thumbImg, err := jpeg.Decode(bytes.NewReader(thumbJPEG))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if thumbImg.Bounds().Dx() > maxThumbWidth || thumbImg.Bounds().Dy() > maxThumbHeight {
+		t.Fatalf("thumb %dx%d exceeds %dx%d", thumbImg.Bounds().Dx(), thumbImg.Bounds().Dy(), maxThumbWidth, maxThumbHeight)
+	}
+}
+
+func TestParseRejectsNaNAndInfSeriesIndex(t *testing.T) {
+	opf := `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Book</dc:title>
+    <meta name="calibre:series" content="S"/>
+    <meta name="calibre:series_index" content="NaN"/>
+  </metadata>
+  <manifest/>
+</package>`
+	meta, err := ParseBytes(buildTestEPUB(t, "content.opf", opf, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.SeriesIndex != 0 {
+		t.Fatalf("expected NaN series index to be ignored (0), got %v", meta.SeriesIndex)
 	}
 }

@@ -102,6 +102,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
@@ -124,6 +125,7 @@ func (s *Server) handleRobots(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleRootRedirect(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	http.Redirect(w, r, "/opds", http.StatusFound)
 }
 
@@ -248,6 +250,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if len(q) > catalog.MaxSearchQueryLen {
+		q = catalog.TruncateRunes(q, catalog.MaxSearchQueryLen)
+	}
 	books := cat.Search(q)
 	qv := url.Values{}
 	if q != "" {
@@ -267,7 +272,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	book, _ := cat.FindByID(r.PathValue("id"))
-	if book == nil {
+	if book == nil || !strings.HasPrefix(book.File.Object, "books/") {
 		http.NotFound(w, r)
 		return
 	}
@@ -282,7 +287,13 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Disposition", contentDisposition(filename))
 	w.Header().Set("Cache-Control", "private, no-store")
-	s.streamObject(w, r, book.File.Object, mimeType)
+	sentBytes := s.streamObject(w, r, book.File.Object, mimeType)
+	if r.Method == http.MethodGet && sentBytes > 0 {
+		s.logger.Info("book downloaded",
+			"username", auth.UsernameFromContext(r.Context()),
+			"book_id", book.ID,
+			"bytes", sentBytes)
+	}
 }
 
 func (s *Server) handleCover(thumb bool) http.HandlerFunc {
@@ -300,6 +311,10 @@ func (s *Server) handleCover(thumb bool) http.HandlerFunc {
 		if thumb {
 			key = book.Cover.ThumbObject
 		}
+		if !strings.HasPrefix(key, "covers/") {
+			http.NotFound(w, r)
+			return
+		}
 		mimeType := book.Cover.MimeType
 		if mimeType == "" {
 			mimeType = "image/jpeg"
@@ -309,38 +324,44 @@ func (s *Server) handleCover(thumb bool) http.HandlerFunc {
 	}
 }
 
-func (s *Server) streamObject(w http.ResponseWriter, r *http.Request, key, fallbackMime string) {
+func (s *Server) streamObject(w http.ResponseWriter, r *http.Request, key, fallbackMime string) int64 {
+	// Fast single-op path for plain full GET without conditional ETag or Range headers.
+	if r.Method == http.MethodGet && r.Header.Get("Range") == "" && r.Header.Get("If-None-Match") == "" {
+		rc, meta, err := s.store.OpenObject(r.Context(), key, 0, -1)
+		if errors.Is(err, storage.ErrNotFound) {
+			http.NotFound(w, r)
+			return 0
+		}
+		if err != nil {
+			s.logger.Error("open object failed", "key", key, "err", err)
+			http.Error(w, "Storage error", http.StatusInternalServerError)
+			return 0
+		}
+		defer rc.Close()
+
+		setObjectHeaders(w, meta, fallbackMime)
+		w.Header().Set("Content-Length", strconv.FormatInt(meta.Size, 10))
+		w.WriteHeader(http.StatusOK)
+		n, _ := io.Copy(w, rc)
+		return n
+	}
+
 	meta, err := s.store.ObjectMeta(r.Context(), key)
 	if errors.Is(err, storage.ErrNotFound) {
 		http.NotFound(w, r)
-		return
+		return 0
 	}
 	if err != nil {
 		s.logger.Error("stat object failed", "key", key, "err", err)
 		http.Error(w, "Storage error", http.StatusInternalServerError)
-		return
+		return 0
 	}
 
-	ct := fallbackMime
-	if ct == "" {
-		ct = meta.ContentType
+	setObjectHeaders(w, meta, fallbackMime)
+	if meta.ETag != "" && matchETag(r.Header.Get("If-None-Match"), meta.ETag) {
+		w.WriteHeader(http.StatusNotModified)
+		return 0
 	}
-	if ct == "" {
-		ct = "application/octet-stream"
-	}
-
-	if meta.ETag != "" {
-		w.Header().Set("ETag", meta.ETag)
-		if matchETag(r.Header.Get("If-None-Match"), meta.ETag) {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-	}
-	if !meta.Updated.IsZero() {
-		w.Header().Set("Last-Modified", meta.Updated.UTC().Format(http.TimeFormat))
-	}
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Accept-Ranges", "bytes")
 
 	offset := int64(0)
 	length := meta.Size
@@ -351,7 +372,7 @@ func (s *Server) streamObject(w http.ResponseWriter, r *http.Request, key, fallb
 		if !ok {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", meta.Size))
 			http.Error(w, "Requested Range Not Satisfiable", http.StatusRequestedRangeNotSatisfiable)
-			return
+			return 0
 		}
 		offset = start
 		length = end - start + 1
@@ -362,23 +383,42 @@ func (s *Server) streamObject(w http.ResponseWriter, r *http.Request, key, fallb
 	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 	if r.Method == http.MethodHead {
 		w.WriteHeader(statusCode)
-		return
+		return 0
 	}
 
 	rc, _, err := s.store.OpenObject(r.Context(), key, offset, length)
 	if errors.Is(err, storage.ErrNotFound) {
 		http.NotFound(w, r)
-		return
+		return 0
 	}
 	if err != nil {
 		s.logger.Error("open object failed", "key", key, "err", err)
 		http.Error(w, "Storage error", http.StatusInternalServerError)
-		return
+		return 0
 	}
 	defer rc.Close()
 
 	w.WriteHeader(statusCode)
-	_, _ = io.Copy(w, rc)
+	n, _ := io.Copy(w, rc)
+	return n
+}
+
+func setObjectHeaders(w http.ResponseWriter, meta storage.ObjectMeta, fallbackMime string) {
+	ct := fallbackMime
+	if ct == "" {
+		ct = meta.ContentType
+	}
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	if meta.ETag != "" {
+		w.Header().Set("ETag", meta.ETag)
+	}
+	if !meta.Updated.IsZero() {
+		w.Header().Set("Last-Modified", meta.Updated.UTC().Format(http.TimeFormat))
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Accept-Ranges", "bytes")
 }
 
 func writeXML(w http.ResponseWriter, contentType string, v any) {
@@ -460,15 +500,35 @@ func matchETag(ifNoneMatch, etag string) bool {
 	return false
 }
 
+// contentDisposition builds an RFC 6266 / RFC 5987 compliant attachment header.
 func contentDisposition(filename string) string {
 	ascii := make([]byte, 0, len(filename))
 	for i := 0; i < len(filename); i++ {
 		c := filename[i]
-		if c >= 32 && c < 127 && c != '"' && c != '\\' {
+		if c >= 32 && c < 127 && c != '"' && c != '\\' && c != ';' {
 			ascii = append(ascii, c)
 		} else {
 			ascii = append(ascii, '_')
 		}
 	}
-	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, string(ascii), url.PathEscape(filename))
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, string(ascii), encodeRFC5987(filename))
+}
+
+func encodeRFC5987(s string) string {
+	const hexChars = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAttrChar := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '!' || c == '#' || c == '$' || c == '&' || c == '+' || c == '-' || c == '.' ||
+			c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+		if isAttrChar {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hexChars[c>>4])
+			b.WriteByte(hexChars[c&0x0F])
+		}
+	}
+	return b.String()
 }

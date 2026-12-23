@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build static Linux x86_64 binary and deploy opds-server to Cloud Run (--no-build).
+# Build static Linux x86_64 binary into a clean staging directory and deploy
+# opds-server to Cloud Run (--no-build), ensuring only ./server and Procfile
+# are uploaded.
 # Usage:
 #   PROJECT_ID="your-project-id" REGION="us-east1" ./deploy/deploy.sh
 
@@ -22,15 +24,18 @@ fi
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
-echo "==> Compiling static Linux amd64 binary (./server)..."
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o server ./cmd/opds-server
-trap 'rm -f "${REPO_ROOT}/server"' EXIT
+STAGE_DIR="$(mktemp -d)"
+trap 'rm -rf "${STAGE_DIR}"' EXIT
+
+echo "==> Compiling static Linux amd64 binary into clean staging dir..."
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "${STAGE_DIR}/server" ./cmd/opds-server
+cp "${REPO_ROOT}/Procfile" "${STAGE_DIR}/Procfile"
 
 echo "==> Deploying ${SERVICE_NAME} to Cloud Run (${PROJECT_ID} / ${REGION})..."
 CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy "${SERVICE_NAME}" \
   --project="${PROJECT_ID}" \
   "${BILLING_PROJECT_ARGS[@]}" \
-  --source . \
+  --source "${STAGE_DIR}" \
   --no-build \
   --base-image=osonly24 \
   --run-upload \
@@ -39,9 +44,10 @@ CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy "${SERVICE_NAME}"
   --service-account="${SA_EMAIL}" \
   --memory=256Mi \
   --cpu=1 \
+  --concurrency=20 \
   --min-instances=0 \
   --max-instances=2 \
-  --set-env-vars="OPDS_BUCKET=${BUCKET_NAME},OPDS_USERS_FILE=/secrets/users.json,OPDS_TITLE=${OPDS_TITLE}" \
+  --set-env-vars="^|^OPDS_BUCKET=${BUCKET_NAME}|OPDS_USERS_FILE=/secrets/users.json|OPDS_TITLE=${OPDS_TITLE}" \
   --set-secrets="/secrets/users.json=${SECRET_NAME}:latest" \
   --labels=managed-by=antigravity \
   --quiet

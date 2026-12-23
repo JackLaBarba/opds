@@ -38,7 +38,13 @@ if ! gcloud storage buckets describe "gs://${BUCKET_NAME}" --project="${PROJECT_
     --soft-delete-duration=7d \
     --quiet
 else
-  echo "    Bucket gs://${BUCKET_NAME} already exists."
+  echo "    Bucket gs://${BUCKET_NAME} already exists; verifying security settings..."
+  gcloud storage buckets update "gs://${BUCKET_NAME}" \
+    --project="${PROJECT_ID}" \
+    "${BILLING_PROJECT_ARGS[@]}" \
+    --uniform-bucket-level-access \
+    --public-access-prevention \
+    --quiet
 fi
 
 echo "==> Creating least-privilege runtime service account ${SA_EMAIL}..."

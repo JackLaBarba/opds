@@ -45,14 +45,38 @@ func (b *LocalUsersBackend) ReadUsers(_ context.Context) (*auth.UsersFile, error
 }
 
 func (b *LocalUsersBackend) WriteUsers(_ context.Context, uf *auth.UsersFile) error {
-	if err := os.MkdirAll(filepath.Dir(b.path), 0o755); err != nil {
+	dir := filepath.Dir(b.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	data, err := uf.MarshalJSONIndent()
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(b.path, data, 0o600)
+	tmp, err := os.CreateTemp(dir, ".users-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, b.path); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func (b *LocalUsersBackend) Close() error { return nil }
@@ -110,7 +134,8 @@ func (b *SecretManagerUsersBackend) WriteUsers(ctx context.Context, uf *auth.Use
 		return fmt.Errorf("add secret version: %w", err)
 	}
 
-	// Best-effort cleanup of prior enabled versions to keep active version count at 1.
+	// Destroy prior enabled versions so active version count stays at 1 (free tier)
+	// and revoked hashes are cleaned up; surface any cleanup failure as a warning.
 	it := b.client.ListSecretVersions(ctx, &secretmanagerpb.ListSecretVersionsRequest{
 		Parent: b.secretName,
 		Filter: "state:ENABLED",
@@ -121,14 +146,17 @@ func (b *SecretManagerUsersBackend) WriteUsers(ctx context.Context, uf *auth.Use
 			break
 		}
 		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: list prior secret versions failed (old versions may remain active): %v\n", err)
 			break
 		}
 		if v.GetName() == added.GetName() {
 			continue
 		}
-		_, _ = b.client.DestroySecretVersion(ctx, &secretmanagerpb.DestroySecretVersionRequest{
+		if _, err := b.client.DestroySecretVersion(ctx, &secretmanagerpb.DestroySecretVersionRequest{
 			Name: v.GetName(),
-		})
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: destroy old secret version %s failed: %v\n", v.GetName(), err)
+		}
 	}
 	return nil
 }
@@ -140,8 +168,8 @@ func (b *SecretManagerUsersBackend) Close() error {
 // AddOrUpdateUser hashes password with Argon2id and stores it for username.
 func AddOrUpdateUser(ctx context.Context, backend UsersBackend, username, password string) error {
 	username = strings.TrimSpace(username)
-	if username == "" || strings.ContainsAny(username, ": \t\r\n") {
-		return fmt.Errorf("invalid username %q (must be non-empty without colons or whitespace)", username)
+	if err := auth.ValidateUsername(username); err != nil {
+		return err
 	}
 	hash, err := auth.HashPassword(password)
 	if err != nil {

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"io/fs"
 	"mime"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,10 +20,12 @@ import (
 	"github.com/JackLaBarba/opds/internal/catalog"
 )
 
-// LocalStore implements Store on a local directory for development and testing.
+// LocalStore implements Store on a local directory using os.Root for kernel-enforced
+// path and symlink confinement.
 type LocalStore struct {
-	root string
-	mu   sync.Mutex
+	rootDir string
+	root    *os.Root
+	mu      sync.Mutex
 }
 
 // NewLocalStore creates a LocalStore rooted at dir, creating it if needed.
@@ -33,50 +37,45 @@ func NewLocalStore(dir string) (*LocalStore, error) {
 	if err := os.MkdirAll(abs, 0o755); err != nil {
 		return nil, fmt.Errorf("create local store dir: %w", err)
 	}
-	return &LocalStore{root: abs}, nil
-}
-
-func (s *LocalStore) safePath(key string) (string, error) {
-	cleaned := filepath.Clean("/" + key)
-	rel := strings.TrimPrefix(cleaned, "/")
-	if rel == "" || strings.HasPrefix(rel, "..") {
-		return "", fmt.Errorf("invalid object key %q", key)
+	r, err := os.OpenRoot(abs)
+	if err != nil {
+		return nil, fmt.Errorf("open root %s: %w", abs, err)
 	}
-	full := filepath.Join(s.root, filepath.FromSlash(rel))
-	if !strings.HasPrefix(full, s.root+string(filepath.Separator)) && full != s.root {
-		return "", fmt.Errorf("key escapes root: %q", key)
-	}
-	return full, nil
+	return &LocalStore{rootDir: abs, root: r}, nil
 }
 
 func (s *LocalStore) CatalogGeneration(_ context.Context) (int64, error) {
-	p, err := s.safePath(CatalogObjectKey)
-	if err != nil {
-		return 0, err
-	}
-	fi, err := os.Stat(p)
+	fi, err := s.root.Stat(CatalogObjectKey)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, ErrNotFound
 	}
 	if err != nil {
 		return 0, err
 	}
+	if fi.IsDir() {
+		return 0, ErrInvalidKey
+	}
 	return fi.ModTime().UnixNano(), nil
 }
 
 func (s *LocalStore) ReadCatalog(_ context.Context) (*catalog.Catalog, int64, error) {
-	p, err := s.safePath(CatalogObjectKey)
-	if err != nil {
-		return nil, 0, err
-	}
-	fi, err := os.Stat(p)
+	f, err := s.root.Open(CatalogObjectKey)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, 0, ErrNotFound
 	}
 	if err != nil {
 		return nil, 0, err
 	}
-	data, err := os.ReadFile(p)
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	if fi.IsDir() {
+		return nil, 0, ErrInvalidKey
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 32<<20))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -94,12 +93,7 @@ func (s *LocalStore) WriteCatalog(_ context.Context, cat *catalog.Catalog, expec
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	p, err := s.safePath(CatalogObjectKey)
-	if err != nil {
-		return 0, err
-	}
-
-	fi, statErr := os.Stat(p)
+	fi, statErr := s.root.Stat(CatalogObjectKey)
 	if expectedGen == 0 {
 		if statErr == nil {
 			return 0, ErrPreconditionFailed
@@ -125,25 +119,25 @@ func (s *LocalStore) WriteCatalog(_ context.Context, cat *catalog.Catalog, expec
 	}
 	data = append(data, '\n')
 
-	tmp, err := os.CreateTemp(s.root, ".catalog-*.tmp")
+	tmpName := ".catalog-" + randomSuffix() + ".tmp"
+	tmp, err := s.root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return 0, err
 	}
-	tmpPath := tmp.Name()
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
-		os.Remove(tmpPath)
+		_ = s.root.Remove(tmpName)
 		return 0, err
 	}
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmpPath)
+		_ = s.root.Remove(tmpName)
 		return 0, err
 	}
-	if err := os.Rename(tmpPath, p); err != nil {
-		os.Remove(tmpPath)
+	if err := s.root.Rename(tmpName, CatalogObjectKey); err != nil {
+		_ = s.root.Remove(tmpName)
 		return 0, err
 	}
-	newFI, err := os.Stat(p)
+	newFI, err := s.root.Stat(CatalogObjectKey)
 	if err != nil {
 		return 0, err
 	}
@@ -151,55 +145,74 @@ func (s *LocalStore) WriteCatalog(_ context.Context, cat *catalog.Catalog, expec
 }
 
 func (s *LocalStore) PutObject(_ context.Context, key string, r io.Reader, _ string) error {
-	p, err := s.safePath(key)
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
+	if dir := path.Dir(key); dir != "." && dir != "" {
+		if err := s.mkdirAll(dir); err != nil {
+			return err
+		}
+	}
+
+	tmpKey := path.Join(path.Dir(key), ".obj-"+randomSuffix()+".tmp")
+	tmp, err := s.root.OpenFile(tmpKey, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(p), ".obj-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
 	if _, err := io.Copy(tmp, r); err != nil {
 		tmp.Close()
-		os.Remove(tmpPath)
+		_ = s.root.Remove(tmpKey)
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmpPath)
+		_ = s.root.Remove(tmpKey)
 		return err
 	}
-	if err := os.Rename(tmpPath, p); err != nil {
-		os.Remove(tmpPath)
+	if err := s.root.Rename(tmpKey, key); err != nil {
+		_ = s.root.Remove(tmpKey)
 		return err
 	}
 	return nil
 }
 
+func (s *LocalStore) mkdirAll(relDir string) error {
+	parts := strings.Split(relDir, "/")
+	cur := ""
+	for _, p := range parts {
+		if cur == "" {
+			cur = p
+		} else {
+			cur = cur + "/" + p
+		}
+		if err := s.root.Mkdir(cur, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *LocalStore) ObjectMeta(_ context.Context, key string) (ObjectMeta, error) {
-	p, err := s.safePath(key)
-	if err != nil {
+	if err := ValidateKey(key); err != nil {
 		return ObjectMeta{}, err
 	}
-	fi, err := os.Stat(p)
+	fi, err := s.root.Stat(key)
 	if errors.Is(err, os.ErrNotExist) {
 		return ObjectMeta{}, ErrNotFound
 	}
 	if err != nil {
 		return ObjectMeta{}, err
 	}
+	if fi.IsDir() {
+		return ObjectMeta{}, ErrNotFound
+	}
 	return localMeta(key, fi), nil
 }
 
 func (s *LocalStore) OpenObject(_ context.Context, key string, offset, length int64) (io.ReadCloser, ObjectMeta, error) {
-	p, err := s.safePath(key)
-	if err != nil {
+	if err := ValidateKey(key); err != nil {
 		return nil, ObjectMeta{}, err
 	}
-	f, err := os.Open(p)
+	f, err := s.root.Open(key)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ObjectMeta{}, ErrNotFound
 	}
@@ -210,6 +223,10 @@ func (s *LocalStore) OpenObject(_ context.Context, key string, offset, length in
 	if err != nil {
 		f.Close()
 		return nil, ObjectMeta{}, err
+	}
+	if fi.IsDir() {
+		f.Close()
+		return nil, ObjectMeta{}, ErrNotFound
 	}
 	meta := localMeta(key, fi)
 	if offset > 0 {
@@ -225,11 +242,10 @@ func (s *LocalStore) OpenObject(_ context.Context, key string, offset, length in
 }
 
 func (s *LocalStore) DeleteObject(_ context.Context, key string) error {
-	p, err := s.safePath(key)
-	if err != nil {
+	if err := ValidateKey(key); err != nil {
 		return err
 	}
-	err = os.Remove(p)
+	err := s.root.Remove(key)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -238,19 +254,15 @@ func (s *LocalStore) DeleteObject(_ context.Context, key string) error {
 
 func (s *LocalStore) ListPrefix(_ context.Context, prefix string) ([]string, error) {
 	var keys []string
-	err := filepath.WalkDir(s.root, func(path string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(s.root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
 			return nil
 		}
-		rel, err := filepath.Rel(s.root, path)
-		if err != nil {
-			return err
-		}
-		key := filepath.ToSlash(rel)
-		if strings.HasPrefix(key, prefix) && !strings.HasPrefix(filepath.Base(path), ".") {
+		key := path.Clean(p)
+		if strings.HasPrefix(key, prefix) && !strings.HasPrefix(path.Base(key), ".") {
 			keys = append(keys, key)
 		}
 		return nil
@@ -258,7 +270,12 @@ func (s *LocalStore) ListPrefix(_ context.Context, prefix string) ([]string, err
 	return keys, err
 }
 
-func (s *LocalStore) Close() error { return nil }
+func (s *LocalStore) Close() error {
+	if s.root != nil {
+		return s.root.Close()
+	}
+	return nil
+}
 
 func localMeta(key string, fi os.FileInfo) ObjectMeta {
 	ct := mime.TypeByExtension(strings.ToLower(filepath.Ext(key)))
@@ -275,6 +292,12 @@ func localMeta(key string, fi os.FileInfo) ObjectMeta {
 		ETag:        `"` + hex.EncodeToString(h[:16]) + `"`,
 		Updated:     fi.ModTime().UTC(),
 	}
+}
+
+func randomSuffix() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
 type limitedReadCloser struct {

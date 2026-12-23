@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/JackLaBarba/opds/internal/catalog"
@@ -12,10 +14,12 @@ import (
 
 func TestLocalStoreCatalogOptimisticConcurrencyAndRangeReads(t *testing.T) {
 	ctx := context.Background()
-	store, err := NewLocalStore(t.TempDir())
+	rootDir := t.TempDir()
+	store, err := NewLocalStore(rootDir)
 	if err != nil {
 		t.Fatalf("NewLocalStore: %v", err)
 	}
+	defer store.Close()
 
 	if _, _, err := store.ReadCatalog(ctx); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
@@ -70,8 +74,38 @@ func TestLocalStoreCatalogOptimisticConcurrencyAndRangeReads(t *testing.T) {
 		t.Fatalf("unexpected meta: %+v", meta)
 	}
 
-	// Path traversal must be rejected.
-	if _, _, err := store.OpenObject(ctx, "../secret", 0, -1); err == nil {
-		t.Fatalf("expected error on path traversal")
+	// M-2: Path traversal against an EXISTING file must fail with ErrInvalidKey (not collapse!).
+	badKeys := []string{
+		"../catalog.json",
+		"books/../catalog.json",
+		"/catalog.json",
+		"books\\B1\\dune.epub",
+		"books/./B1/dune.epub",
+		"books/B1/dune\x00.epub",
+	}
+	for _, k := range badKeys {
+		if _, _, err := store.OpenObject(ctx, k, 0, -1); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("OpenObject(%q) = %v, want ErrInvalidKey", k, err)
+		}
+		if err := store.PutObject(ctx, k, bytes.NewReader(payload), ""); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("PutObject(%q) = %v, want ErrInvalidKey", k, err)
+		}
+	}
+
+	// M-2: Directory access returns ErrNotFound.
+	if _, err := store.ObjectMeta(ctx, "books/B1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ObjectMeta on directory = %v, want ErrNotFound", err)
+	}
+
+	// M-2: Symlink pointing outside rootDir is blocked by os.Root.
+	outsideFile := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(rootDir, "books", "escape.epub")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.OpenObject(ctx, "books/escape.epub", 0, -1); err == nil {
+		t.Fatalf("expected symlink escape outside rootDir to fail")
 	}
 }

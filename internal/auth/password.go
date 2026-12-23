@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"strings"
 	"time"
@@ -15,12 +16,25 @@ import (
 )
 
 const (
+	// MinPasswordLength enforces a minimum length for internet-exposed HTTP Basic Auth accounts.
+	MinPasswordLength = 12
+	// MaxPasswordLength bounds password length to prevent oversized Basic Auth inputs.
+	MaxPasswordLength = 256
+
 	// OWASP-recommended Argon2id parameters tuned to stay well within Cloud Run 256Mi RAM.
 	argonTime    uint32 = 3
 	argonMemory  uint32 = 32 * 1024 // 32 MiB
 	argonThreads uint8  = 1
 	argonKeyLen  uint32 = 32
 	argonSaltLen        = 16
+
+	minArgonMemory      uint32 = 1024
+	maxArgonMemory      uint32 = 256 * 1024
+	maxArgonIterations  uint32 = 20
+	maxArgonParallelism uint8  = 4
+	minArgonSaltLen            = 16
+	minArgonHashLen            = 16
+	maxArgonHashLen            = 64
 )
 
 // UsersFile is the JSON structure stored in Secret Manager (opds-users) or a local file.
@@ -85,10 +99,54 @@ func (u *UsersFile) MarshalJSONIndent() ([]byte, error) {
 	return append(b, '\n'), nil
 }
 
+// ValidateUsername checks that a username is safe for HTTP Basic Auth and logging.
+func ValidateUsername(username string) error {
+	if username == "" || len(username) > 128 {
+		return errors.New("username must be 1 to 128 characters")
+	}
+	for i := 0; i < len(username); i++ {
+		c := username[i]
+		if c < 0x20 || c == 0x7f || c == ':' || c == ' ' || c == '\t' {
+			return fmt.Errorf("invalid username %q (must not contain colons, spaces, or control characters)", username)
+		}
+	}
+	return nil
+}
+
+// ValidatePassword checks password length bounds for HTTP Basic Auth accounts.
+func ValidatePassword(password string) error {
+	if len(password) < MinPasswordLength {
+		return fmt.Errorf("password must be at least %d characters", MinPasswordLength)
+	}
+	if len(password) > MaxPasswordLength {
+		return fmt.Errorf("password must be at most %d characters", MaxPasswordLength)
+	}
+	return nil
+}
+
+// GeneratePassword generates a high-entropy, easy-to-type random password using crypto/rand.
+func GeneratePassword(length int) (string, error) {
+	if length < MinPasswordLength {
+		length = 20
+	}
+	// Unambiguous alphanumeric alphabet (excludes 0/O, 1/l/I).
+	const alphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	maxIdx := big.NewInt(int64(len(alphabet)))
+	out := make([]byte, length)
+	for i := range out {
+		n, err := rand.Int(rand.Reader, maxIdx)
+		if err != nil {
+			return "", fmt.Errorf("generate random password: %w", err)
+		}
+		out[i] = alphabet[n.Int64()]
+	}
+	return string(out), nil
+}
+
 // HashPassword hashes a plaintext password with Argon2id and returns a PHC string.
 func HashPassword(password string) (string, error) {
-	if len(password) == 0 {
-		return "", errors.New("password must not be empty")
+	if err := ValidatePassword(password); err != nil {
+		return "", err
 	}
 	salt := make([]byte, argonSaltLen)
 	if _, err := rand.Read(salt); err != nil {
@@ -103,8 +161,11 @@ func HashPassword(password string) (string, error) {
 
 // VerifyPassword verifies a plaintext password against an encoded Argon2id PHC hash.
 func VerifyPassword(password, encoded string) (bool, error) {
+	if len(password) == 0 || len(password) > MaxPasswordLength {
+		return false, nil
+	}
 	parts := strings.Split(encoded, "$")
-	if len(parts) != 6 || parts[1] != "argon2id" {
+	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {
 		return false, errors.New("unsupported password hash format")
 	}
 
@@ -118,7 +179,9 @@ func VerifyPassword(password, encoded string) (bool, error) {
 	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &memory, &iterations, &parallelism); err != nil {
 		return false, fmt.Errorf("parse argon2 params: %w", err)
 	}
-	if memory == 0 || iterations == 0 || parallelism == 0 || memory > 256*1024 {
+	if memory < minArgonMemory || memory > maxArgonMemory ||
+		iterations == 0 || iterations > maxArgonIterations ||
+		parallelism == 0 || parallelism > maxArgonParallelism {
 		return false, errors.New("invalid argon2 parameters")
 	}
 
@@ -126,9 +189,15 @@ func VerifyPassword(password, encoded string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("decode salt: %w", err)
 	}
+	if len(salt) < minArgonSaltLen {
+		return false, errors.New("argon2 salt too short")
+	}
 	wantHash, err := base64.RawStdEncoding.DecodeString(parts[5])
 	if err != nil {
 		return false, fmt.Errorf("decode hash: %w", err)
+	}
+	if len(wantHash) < minArgonHashLen || len(wantHash) > maxArgonHashLen {
+		return false, errors.New("invalid argon2 hash length")
 	}
 
 	gotHash := argon2.IDKey([]byte(password), salt, iterations, memory, parallelism, uint32(len(wantHash)))
