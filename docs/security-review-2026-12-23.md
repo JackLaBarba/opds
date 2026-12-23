@@ -91,4 +91,25 @@
 
 ## Verification
 
-Regression tests were added covering every High, Medium, and Low fix across `internal/auth`, `internal/epub`, `internal/storage`, `internal/catalog`, `internal/admin`, and `internal/opds`, verified with `go vet ./...` and `go test -race ./...`.
+Regression tests were added covering every High, Medium, and Low fix across `cmd/opds-admin`, `internal/auth`, `internal/epub`, `internal/storage`, `internal/catalog`, `internal/admin`, `internal/opds`, and `internal/web`, verified with `go vet ./...` and `go test -race ./...`.
+
+---
+
+## Pass 2 — Post-HTML UI Security & Functional Audit
+
+A second independent, read-only pass reviewed the newly added `internal/web` HTML catalog UI and verified all Pass 1 remediations. No Critical vulnerabilities, XSS, open redirects, or auth/path-traversal regressions were found. All 14 identified security and functional issues were fixed and covered by regression tests:
+
+- **High (Functional)**:
+  - `cmd/opds-admin/main.go`: Added `parseInterspersedFlags` so flags placed after positional arguments (e.g., `opds-admin add book.epub --title ...`, `opds-admin edit <id> --title ...`) work as documented.
+  - `deploy/deploy.sh`, `deploy/setup-gcp.sh`: Used Bash 3.2-safe empty array expansion (`${BILLING_PROJECT_ARGS[@]+"${BILLING_PROJECT_ARGS[@]}"}`) for macOS default `/bin/bash` compatibility under `set -u`.
+  - `internal/epub/epub.go`: Added normalized ZIP path lookup with `url.PathUnescape` fallback so EPUBs with percent-encoded (`%20`, non-ASCII) or Windows-separated OPF/cover paths parse reliably.
+- **Medium (Security & Functional)**:
+  - `internal/auth/middleware.go`: Serialized `reloadFromDisk` with `reloadMu` to eliminate concurrent reload races overwriting a newer revocation with stale data.
+  - `internal/web/web.go`, `cmd/opds-server/main.go`: Added optional `OPDS_PUBLIC_URL` (`PublicBaseURL`), strict `Host` validation in `buildOPDSURL`, and gated `X-Forwarded-Proto` behind `TrustedProxyHops` / `K_SERVICE`.
+  - `internal/opds/handler.go`, `internal/web/web.go`: Implemented RFC 9110 §13.1.2 weak ETag (`W/"..."`) comparison across all `If-None-Match` headers so Cloud Run GFE-weakened ETags return `304 Not Modified`.
+  - `internal/opds/handler.go`: Deferred `Content-Disposition`, `Cache-Control`, `ETag`, and `Content-Range` until after validation/object open succeeds so 404/416/500 errors never leak download or long-cache headers.
+  - `internal/admin/admin.go`: Made `RebuildIndex` recover cleanly from corrupted `catalog.json` and guarantee unique book IDs across duplicate directories.
+  - `internal/catalog/catalog.go`, `internal/web/templates/book.html`: Filtered empty slugs in `SeriesList()`/group lookups and rendered plain text instead of broken `<a>` tags when slugs are empty.
+- **Low**:
+  - Validated ASCII digits in `formatPublished` before slicing, fell back to `RemoteAddr` on non-IP `X-Forwarded-For` tokens and returned `408 Request Timeout` on `context.DeadlineExceeded`, added `Content-Length` + `HEAD` body suppression in `render`/`writeXML`, guaranteed strictly monotonic mtime generations in `LocalStore.WriteCatalog`, and aligned `SPEC.md` (`OPDS_REFRESH_TTL`, length-prefixed HMAC formula, HTML UI status).
+

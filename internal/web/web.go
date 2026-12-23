@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html/template"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -31,18 +32,22 @@ const (
 
 // Config configures the HTML browsing UI.
 type Config struct {
-	Title        string
-	PageSize     int
-	CatalogCache *catalog.Cache
-	Logger       *slog.Logger
+	Title            string
+	PageSize         int
+	PublicBaseURL    string // Optional canonical base URL (e.g. https://jacks-opds.cloud.run)
+	TrustedProxyHops int    // Mirrors auth.Config.TrustedProxyHops; gates X-Forwarded-Proto trust
+	CatalogCache     *catalog.Cache
+	Logger           *slog.Logger
 }
 
 // Handler serves the server-rendered HTML library browsing UI.
 type Handler struct {
-	title    string
-	pageSize int
-	cache    *catalog.Cache
-	logger   *slog.Logger
+	title            string
+	pageSize         int
+	publicBaseURL    string
+	trustedProxyHops int
+	cache            *catalog.Cache
+	logger           *slog.Logger
 
 	cssETag   string
 	booksTmpl *template.Template
@@ -89,14 +94,8 @@ func NewHandler(cfg Config) (*Handler, error) {
 		"formatIndex": func(v float64) string {
 			return strconv.FormatFloat(v, 'f', -1, 64)
 		},
-		"formatBytes": formatBytes,
-		"formatPublished": func(s string) string {
-			s = strings.TrimSpace(s)
-			if len(s) >= 10 && s[4] == '-' && s[7] == '-' {
-				return s[:10]
-			}
-			return s
-		},
+		"formatBytes":     formatBytes,
+		"formatPublished": formatPublished,
 	}
 
 	parsePage := func(pageFile string) (*template.Template, error) {
@@ -118,14 +117,16 @@ func NewHandler(cfg Config) (*Handler, error) {
 
 	sum := sha256.Sum256(styleCSS)
 	return &Handler{
-		title:     cfg.Title,
-		pageSize:  cfg.PageSize,
-		cache:     cfg.CatalogCache,
-		logger:    cfg.Logger,
-		cssETag:   `"` + hex.EncodeToString(sum[:12]) + `"`,
-		booksTmpl: booksTmpl,
-		groupTmpl: groupTmpl,
-		bookTmpl:  bookTmpl,
+		title:            cfg.Title,
+		pageSize:         cfg.PageSize,
+		publicBaseURL:    strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/"),
+		trustedProxyHops: cfg.TrustedProxyHops,
+		cache:            cfg.CatalogCache,
+		logger:           cfg.Logger,
+		cssETag:          `"` + hex.EncodeToString(sum[:12]) + `"`,
+		booksTmpl:        booksTmpl,
+		groupTmpl:        groupTmpl,
+		bookTmpl:         bookTmpl,
 	}, nil
 }
 
@@ -229,7 +230,7 @@ func (h *Handler) handleAuthors(w http.ResponseWriter, r *http.Request) {
 		ItemBasePath: "/authors",
 		Groups:       authors,
 	}
-	h.render(w, h.groupTmpl, data)
+	h.render(w, r, h.groupTmpl, data)
 }
 
 func (h *Handler) handleAuthorBooks(w http.ResponseWriter, r *http.Request) {
@@ -260,7 +261,7 @@ func (h *Handler) handleSeries(w http.ResponseWriter, r *http.Request) {
 		ItemBasePath: "/series",
 		Groups:       series,
 	}
-	h.render(w, h.groupTmpl, data)
+	h.render(w, r, h.groupTmpl, data)
 }
 
 func (h *Handler) handleSeriesBooks(w http.ResponseWriter, r *http.Request) {
@@ -291,7 +292,7 @@ func (h *Handler) handleTags(w http.ResponseWriter, r *http.Request) {
 		ItemBasePath: "/tags",
 		Groups:       tags,
 	}
-	h.render(w, h.groupTmpl, data)
+	h.render(w, r, h.groupTmpl, data)
 }
 
 func (h *Handler) handleTagBooks(w http.ResponseWriter, r *http.Request) {
@@ -346,14 +347,14 @@ func (h *Handler) handleBookDetail(w http.ResponseWriter, r *http.Request) {
 		basePageData: h.baseData(r, cat, "", book.Title, ""),
 		Book:         *book,
 	}
-	h.render(w, h.bookTmpl, data)
+	h.render(w, r, h.bookTmpl, data)
 }
 
 func (h *Handler) handleStyleCSS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.Header().Set("ETag", h.cssETag)
-	if strings.TrimSpace(r.Header.Get("If-None-Match")) == h.cssETag {
+	if matchWeakIfNoneMatch(r.Header.Values("If-None-Match"), h.cssETag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -433,7 +434,7 @@ func (h *Handler) renderBooksPage(
 		PrevURL:         prevURL,
 		NextURL:         nextURL,
 	}
-	h.render(w, h.booksTmpl, data)
+	h.render(w, r, h.booksTmpl, data)
 }
 
 func (h *Handler) baseData(r *http.Request, cat *catalog.Catalog, activeNav, pageTitle, query string) basePageData {
@@ -445,7 +446,7 @@ func (h *Handler) baseData(r *http.Request, cat *catalog.Catalog, activeNav, pag
 		HasSeries:    len(cat.SeriesList()) > 0,
 		HasTags:      len(cat.Tags()) > 0,
 		Query:        query,
-		OPDSURL:      buildOPDSURL(r),
+		OPDSURL:      h.buildOPDSURL(r),
 		Username:     auth.UsernameFromContext(r.Context()),
 	}
 }
@@ -460,7 +461,7 @@ func (h *Handler) loadCatalog(w http.ResponseWriter, r *http.Request) (*catalog.
 	return cat, true
 }
 
-func (h *Handler) render(w http.ResponseWriter, tmpl *template.Template, data any) {
+func (h *Handler) render(w http.ResponseWriter, r *http.Request, tmpl *template.Template, data any) {
 	var buf bytes.Buffer
 	if err := tmpl.ExecuteTemplate(&buf, "layout", data); err != nil {
 		h.logger.Error("render html template failed", "err", err)
@@ -470,20 +471,105 @@ func (h *Handler) render(w http.ResponseWriter, tmpl *template.Template, data an
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Security-Policy", htmlCSP)
+	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
 	w.WriteHeader(http.StatusOK)
-	_, _ = buf.WriteTo(w)
+	if r.Method != http.MethodHead {
+		_, _ = buf.WriteTo(w)
+	}
 }
 
-func buildOPDSURL(r *http.Request) string {
+func (h *Handler) buildOPDSURL(r *http.Request) string {
+	if h.publicBaseURL != "" {
+		return h.publicBaseURL + "/opds"
+	}
 	host := strings.TrimSpace(r.Host)
-	if host == "" {
+	if !isSafeHost(host) {
 		return "/opds"
 	}
 	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") || os.Getenv("K_SERVICE") != "" {
+	if r.TLS != nil || os.Getenv("K_SERVICE") != "" ||
+		(h.trustedProxyHops > 0 && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")) {
 		scheme = "https"
 	}
 	return scheme + "://" + host + "/opds"
+}
+
+// isSafeHost validates that a Host header is a plain hostname or IP with optional numeric port.
+func isSafeHost(raw string) bool {
+	if raw == "" || len(raw) > 255 {
+		return false
+	}
+	host := raw
+	if h, port, err := net.SplitHostPort(raw); err == nil {
+		host = h
+		if port == "" {
+			return false
+		}
+		for i := 0; i < len(port); i++ {
+			if port[i] < '0' || port[i] > '9' {
+				return false
+			}
+		}
+	} else {
+		host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	}
+	if host == "" {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return true
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return !strings.HasPrefix(host, ".") && !strings.HasSuffix(host, ".")
+}
+
+func matchWeakIfNoneMatch(headerValues []string, etag string) bool {
+	if len(headerValues) == 0 || etag == "" {
+		return false
+	}
+	target := stripWeakPrefix(etag)
+	for _, hdr := range headerValues {
+		for _, part := range strings.Split(hdr, ",") {
+			tag := strings.TrimSpace(part)
+			if tag == "*" || (tag != "" && stripWeakPrefix(tag) == target) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stripWeakPrefix(tag string) string {
+	tag = strings.TrimSpace(tag)
+	if strings.HasPrefix(tag, "W/") || strings.HasPrefix(tag, "w/") {
+		return strings.TrimSpace(tag[2:])
+	}
+	return tag
+}
+
+// formatPublished truncates ISO-8601 timestamps (YYYY-MM-DD...) to YYYY-MM-DD safely.
+func formatPublished(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 10 && s[4] == '-' && s[7] == '-' &&
+		isASCIIDigits(s[0:4]) && isASCIIDigits(s[5:7]) && isASCIIDigits(s[8:10]) {
+		return s[:10]
+	}
+	return s
+}
+
+func isASCIIDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 func parsePage(r *http.Request) int {

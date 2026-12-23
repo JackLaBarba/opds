@@ -189,7 +189,7 @@ gs://<bucket-name>/
 ### 5.3 Concurrency & Cache Freshness
 
 - **Atomic writes**: `opds-admin` reads `catalog.json` along with its GCS object `generation`, and writes back with `If-Generation-Match=<generation>`. If another write occurred concurrently, it retries safely rather than losing updates.
-- **Zero-redeploy reads**: `opds-server` caches the parsed catalog in memory and checks GCS object metadata (`Attrs()`) at most once every 30 seconds (configurable via `CATALOG_REFRESH_TTL`). If the generation changed, it reloads `catalog.json` atomically via an `atomic.Pointer`.
+- **Zero-redeploy reads**: `opds-server` caches the parsed catalog in memory and checks GCS object metadata (`Attrs()`) at most once every 30 seconds (configurable via `OPDS_REFRESH_TTL`). If the generation changed, it reloads `catalog.json` atomically via an `atomic.Pointer`.
 
 ---
 
@@ -206,7 +206,7 @@ gs://<bucket-name>/
   - Each friend receives their own username and password so access can be revoked individually without affecting other friends.
   - Plaintext passwords are never committed to Git, never stored in GCS, and never passed as plaintext Cloud Run environment variables.
 - **Mounting secrets**: Cloud Run mounts `opds-users:latest` as a read-only secret volume (`/secrets/users.json`) via `--set-secrets`.
-- **Fast burst-safe authentication**: Because OPDS readers send Basic Auth on dozens of concurrent thumbnail requests per page load, the server maintains an in-memory, short-TTL (5-minute) verified-credential cache keyed by `HMAC-SHA256(ephemeral-process-key, username + "\x00" + password)`. Raw passwords are never retained in memory, cold checks run full `argon2id` verification, and burst thumbnail fetches authenticate in microseconds.
+- **Fast burst-safe authentication**: Because OPDS readers send Basic Auth on dozens of concurrent thumbnail requests per page load, the server maintains an in-memory, short-TTL (5-minute) verified-credential cache keyed by `HMAC-SHA256(ephemeral-process-key, uint32be(len(username)) || username || password)`. Raw passwords are never retained in memory, cold checks run full `argon2id` verification, and burst thumbnail fetches authenticate in microseconds.
 - **Abuse protection**:
   - Per-IP rate limiting on failed authentication attempts (e.g., 10 failures per 5 minutes → `429 Too Many Requests` with `Retry-After`) + constant-time comparisons.
   - Structured Cloud Logging on auth failures (logging username + source IP, never passwords).
@@ -373,5 +373,5 @@ opds/
 - **Language**: Go
 - **Domain**: Free `<subdomain>.cloud.run` domain
 - **Friend Accounts**: Per-friend username/password accounts (`argon2id` hashes in Secret Manager)
-- **Browser Web View**: Deferred to a future iteration (v1 is strictly OPDS 1.2 XML)
+- **Browser Web View**: Implemented as a zero-JS server-rendered HTML catalog at `/` (`internal/web`) behind the same HTTP Basic Auth and strict zero-script CSP
 - **GCP Project & Region**: New standard billed GCP project in `us-east1` (cost- and availability-optimized Tier 1 region)

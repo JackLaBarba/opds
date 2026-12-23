@@ -125,3 +125,42 @@ func TestLocalUsersBackendLifecycle(t *testing.T) {
 		t.Fatalf("expected 0 users, got %d", len(users))
 	}
 }
+
+func TestRebuildIndexRecoversFromCorruptedCatalogAndDuplicateDirs(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.NewLocalStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	srcDir := t.TempDir()
+	p1 := writeSampleEPUB(t, srcDir, "a.epub", "Book A", "Author A")
+	p2 := writeSampleEPUB(t, srcDir, "b.epub", "Book B", "Author B")
+
+	// Place two EPUBs under the same books/SHAREDID/ directory and corrupt catalog.json.
+	for name, p := range map[string]string{"books/SHAREDID/a.epub": p1, "books/SHAREDID/b.epub": p2} {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.PutObject(ctx, name, bytes.NewReader(data), "application/epub+zip"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "catalog.json"), []byte("{not valid json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rebuilt, err := RebuildIndex(ctx, store)
+	if err != nil {
+		t.Fatalf("RebuildIndex failed on corrupted catalog: %v", err)
+	}
+	if len(rebuilt.Books) != 2 {
+		t.Fatalf("expected 2 books, got %d", len(rebuilt.Books))
+	}
+	if rebuilt.Books[0].ID == rebuilt.Books[1].ID {
+		t.Fatalf("expected distinct IDs for books sharing a folder, got duplicate %q", rebuilt.Books[0].ID)
+	}
+}

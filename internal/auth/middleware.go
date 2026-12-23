@@ -83,6 +83,7 @@ type Authenticator struct {
 	dummyHash string
 	hashSem   chan struct{}
 
+	reloadMu     sync.Mutex
 	mu           sync.RWMutex
 	users        *UsersFile
 	usersGen     uint64
@@ -195,7 +196,11 @@ func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 			http.Error(w, "Service Temporarily Unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			http.Error(w, "Request Timeout", http.StatusRequestTimeout)
 			return
 		}
 		if errors.Is(err, errPerIPConcurrency) {
@@ -320,7 +325,20 @@ func (a *Authenticator) releaseInflight(bucketKey string) {
 
 // reloadFromDisk reads the users file and hashes its contents (rather than relying on ModTime,
 // which is not guaranteed to update on Cloud Run Secret Manager volume mounts).
+// reloadMu serializes disk reads so concurrent reloads cannot overwrite a newer revocation with stale data.
 func (a *Authenticator) reloadFromDisk(force bool) error {
+	if !force {
+		a.mu.RLock()
+		tooSoon := time.Since(a.lastReloaded) < a.reloadInterval
+		a.mu.RUnlock()
+		if tooSoon {
+			return nil
+		}
+	}
+
+	a.reloadMu.Lock()
+	defer a.reloadMu.Unlock()
+
 	a.mu.RLock()
 	tooSoon := !force && time.Since(a.lastReloaded) < a.reloadInterval
 	prevDigest := a.fileDigest
@@ -458,49 +476,62 @@ func (a *Authenticator) evictFailuresLocked(now, cutoff time.Time) {
 }
 
 func (a *Authenticator) clientRateLimitKey(r *http.Request) string {
-	rawIP := a.extractClientIP(r)
-	return normalizeRateLimitIP(rawIP)
-}
-
-// extractClientIP resolves the client IP using TrustedProxyHops across all X-Forwarded-For headers.
-// When TrustedProxyHops <= 0, X-Forwarded-For is ignored and r.RemoteAddr is used directly.
-func (a *Authenticator) extractClientIP(r *http.Request) string {
-	if a.trustedProxyHops > 0 {
-		var addrs []string
-		for _, hdr := range r.Header.Values("X-Forwarded-For") {
-			for _, part := range strings.Split(hdr, ",") {
-				if candidate := strings.TrimSpace(part); candidate != "" {
-					addrs = append(addrs, candidate)
-				}
-			}
-		}
-		if len(addrs) > 0 {
-			idx := len(addrs) - a.trustedProxyHops
-			if idx < 0 {
-				idx = 0
-			}
-			return addrs[idx]
+	if rawIP := a.extractForwardedIP(r); rawIP != "" {
+		if norm, ok := parseAndNormalizeIP(rawIP); ok {
+			return norm
 		}
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	remote := remoteAddrHost(r.RemoteAddr)
+	if norm, ok := parseAndNormalizeIP(remote); ok {
+		return norm
+	}
+	return sanitizeLogField(remote)
+}
+
+// extractForwardedIP resolves the client IP using TrustedProxyHops across all X-Forwarded-For headers.
+// When TrustedProxyHops <= 0, X-Forwarded-For is ignored.
+func (a *Authenticator) extractForwardedIP(r *http.Request) string {
+	if a.trustedProxyHops <= 0 {
+		return ""
+	}
+	var addrs []string
+	for _, hdr := range r.Header.Values("X-Forwarded-For") {
+		for _, part := range strings.Split(hdr, ",") {
+			if candidate := strings.TrimSpace(part); candidate != "" {
+				addrs = append(addrs, candidate)
+			}
+		}
+	}
+	if len(addrs) == 0 {
+		return ""
+	}
+	idx := len(addrs) - a.trustedProxyHops
+	if idx < 0 {
+		idx = 0
+	}
+	return addrs[idx]
+}
+
+func remoteAddrHost(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
 	if err == nil && host != "" {
 		return host
 	}
-	return r.RemoteAddr
+	return strings.TrimSpace(remoteAddr)
 }
 
-// normalizeRateLimitIP buckets IPv6 clients by /64 prefix to prevent /64 rotation bypasses,
+// parseAndNormalizeIP buckets IPv6 clients by /64 prefix to prevent /64 rotation bypasses,
 // and unmaps IPv4-mapped IPv6 addresses to canonical IPv4 strings.
-func normalizeRateLimitIP(raw string) string {
+func parseAndNormalizeIP(raw string) (string, bool) {
 	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
 	if err != nil {
-		return strings.TrimSpace(raw)
+		return "", false
 	}
 	addr = addr.Unmap()
 	if addr.Is6() {
-		return netip.PrefixFrom(addr, 64).Masked().String()
+		return netip.PrefixFrom(addr, 64).Masked().String(), true
 	}
-	return addr.String()
+	return addr.String(), true
 }
 
 func hasControlChars(s string) bool {

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/JackLaBarba/opds/internal/catalog"
 )
@@ -141,7 +142,16 @@ func (s *LocalStore) WriteCatalog(_ context.Context, cat *catalog.Catalog, expec
 	if err != nil {
 		return 0, err
 	}
-	return newFI.ModTime().UnixNano(), nil
+	gen := newFI.ModTime().UnixNano()
+	if expectedGen > 0 && gen <= expectedGen {
+		bumped := time.Unix(0, expectedGen+1)
+		if err := os.Chtimes(filepath.Join(s.rootDir, CatalogObjectKey), bumped, bumped); err == nil {
+			if bumpedFI, err := s.root.Stat(CatalogObjectKey); err == nil {
+				gen = bumpedFI.ModTime().UnixNano()
+			}
+		}
+	}
+	return gen, nil
 }
 
 func (s *LocalStore) PutObject(_ context.Context, key string, r io.Reader, _ string) error {

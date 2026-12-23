@@ -34,7 +34,7 @@ cp "${REPO_ROOT}/Procfile" "${STAGE_DIR}/Procfile"
 echo "==> Deploying ${SERVICE_NAME} to Cloud Run (${PROJECT_ID} / ${REGION})..."
 CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy "${SERVICE_NAME}" \
   --project="${PROJECT_ID}" \
-  "${BILLING_PROJECT_ARGS[@]}" \
+  ${BILLING_PROJECT_ARGS[@]+"${BILLING_PROJECT_ARGS[@]}"} \
   --source "${STAGE_DIR}" \
   --no-build \
   --base-image=osonly24 \
@@ -54,7 +54,7 @@ CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy "${SERVICE_NAME}"
 
 SERVICE_URL=$(gcloud run services describe "${SERVICE_NAME}" \
   --project="${PROJECT_ID}" \
-  "${BILLING_PROJECT_ARGS[@]}" \
+  ${BILLING_PROJECT_ARGS[@]+"${BILLING_PROJECT_ARGS[@]}"} \
   --region="${REGION}" \
   --format="value(status.url)" \
   --quiet)

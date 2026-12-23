@@ -131,7 +131,7 @@ func runAdd(ctx context.Context, cfg globalConfig, args []string) error {
 	fs.StringVar(&summary, "summary", "", "Override book summary/description")
 	fs.StringVar(&language, "language", "", "Override language code (e.g. en)")
 	fs.BoolVar(&force, "force", false, "Add even if an EPUB with the same SHA-256 already exists")
-	if err := fs.Parse(args); err != nil {
+	if err := parseInterspersedFlags(fs, args); err != nil {
 		return err
 	}
 	files := fs.Args()
@@ -183,7 +183,7 @@ func runAdd(ctx context.Context, cfg globalConfig, args []string) error {
 func runList(ctx context.Context, cfg globalConfig, args []string) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	bindGlobalFlags(fs, &cfg)
-	if err := fs.Parse(args); err != nil {
+	if err := parseInterspersedFlags(fs, args); err != nil {
 		return err
 	}
 	store, err := openStore(ctx, cfg)
@@ -243,7 +243,7 @@ func runEdit(ctx context.Context, cfg globalConfig, args []string) error {
 	fs.StringVar(&publisher, "publisher", "", "New publisher")
 	fs.StringVar(&published, "published", "", "New publication date")
 	fs.StringVar(&isbn, "isbn", "", "New ISBN")
-	if err := fs.Parse(args); err != nil {
+	if err := parseInterspersedFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
@@ -313,7 +313,7 @@ func runEdit(ctx context.Context, cfg globalConfig, args []string) error {
 func runRemove(ctx context.Context, cfg globalConfig, args []string) error {
 	fs := flag.NewFlagSet("remove", flag.ContinueOnError)
 	bindGlobalFlags(fs, &cfg)
-	if err := fs.Parse(args); err != nil {
+	if err := parseInterspersedFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
@@ -336,7 +336,7 @@ func runRemove(ctx context.Context, cfg globalConfig, args []string) error {
 func runRebuild(ctx context.Context, cfg globalConfig, args []string) error {
 	fs := flag.NewFlagSet("rebuild-index", flag.ContinueOnError)
 	bindGlobalFlags(fs, &cfg)
-	if err := fs.Parse(args); err != nil {
+	if err := parseInterspersedFlags(fs, args); err != nil {
 		return err
 	}
 	store, err := openStore(ctx, cfg)
@@ -369,7 +369,7 @@ func runUser(ctx context.Context, cfg globalConfig, args []string) error {
 		)
 		fs.BoolVar(&passwordStdin, "password-stdin", false, "Read password from stdin instead of prompting interactively")
 		fs.BoolVar(&generate, "generate", false, "Generate a strong random 20-character password and print it once")
-		if err := fs.Parse(rest); err != nil {
+		if err := parseInterspersedFlags(fs, rest); err != nil {
 			return err
 		}
 		if fs.NArg() != 1 {
@@ -410,7 +410,7 @@ func runUser(ctx context.Context, cfg globalConfig, args []string) error {
 	case "list":
 		fs := flag.NewFlagSet("user list", flag.ContinueOnError)
 		bindGlobalFlags(fs, &cfg)
-		if err := fs.Parse(rest); err != nil {
+		if err := parseInterspersedFlags(fs, rest); err != nil {
 			return err
 		}
 		backend, err := openUsersBackend(ctx, cfg)
@@ -437,7 +437,7 @@ func runUser(ctx context.Context, cfg globalConfig, args []string) error {
 	case "remove":
 		fs := flag.NewFlagSet("user remove", flag.ContinueOnError)
 		bindGlobalFlags(fs, &cfg)
-		if err := fs.Parse(rest); err != nil {
+		if err := parseInterspersedFlags(fs, rest); err != nil {
 			return err
 		}
 		if fs.NArg() != 1 {
@@ -458,6 +458,47 @@ func runUser(ctx context.Context, cfg globalConfig, args []string) error {
 	default:
 		return fmt.Errorf("unknown user subcommand %q (expected add, list, or remove)", action)
 	}
+}
+
+type boolFlag interface {
+	IsBoolFlag() bool
+}
+
+// parseInterspersedFlags reorders flags placed after positional arguments before calling fs.Parse,
+// so both "opds-admin edit --title X <id>" and "opds-admin edit <id> --title X" work as expected.
+func parseInterspersedFlags(fs *flag.FlagSet, args []string) error {
+	var flags, positional []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if len(a) > 1 && a[0] == '-' {
+			flags = append(flags, a)
+			// If it is not "-flag=val", check whether the registered flag expects a separate value token.
+			if !strings.Contains(a, "=") {
+				name := strings.TrimLeft(a, "-")
+				if f := fs.Lookup(name); f != nil {
+					if bf, ok := f.Value.(boolFlag); !ok || !bf.IsBoolFlag() {
+						if i+1 < len(args) {
+							i++
+							flags = append(flags, args[i])
+						}
+					}
+				}
+			}
+			continue
+		}
+		positional = append(positional, a)
+	}
+	reordered := make([]string, 0, len(flags)+len(positional)+1)
+	reordered = append(reordered, flags...)
+	if len(positional) > 0 {
+		reordered = append(reordered, "--")
+		reordered = append(reordered, positional...)
+	}
+	return fs.Parse(reordered)
 }
 
 func parseFiniteFlagFloat(s string) (float64, error) {

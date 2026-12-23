@@ -196,4 +196,36 @@ func TestOPDSServerEndToEnd(t *testing.T) {
 	if strings.Contains(cd, "UTF-8''O'Reilly") || strings.Contains(cd, "(") && strings.Contains(strings.Split(cd, "UTF-8''")[1], "(") {
 		t.Fatalf("expected RFC 5987 encoding of non-attr chars, got %q", cd)
 	}
+
+	// 9. Weak ETag (W/"...") from Cloud Run GFE still matches for 304.
+	covRec := authedGet("/opds/books/" + book.ID + "/cover")
+	weakReq := httptest.NewRequest(http.MethodGet, "/opds/books/"+book.ID+"/cover", nil)
+	weakReq.SetBasicAuth("alice", "friend-strong-pass!")
+	weakReq.Header.Set("If-None-Match", "W/"+covRec.Header().Get("ETag"))
+	weakRec := httptest.NewRecorder()
+	srv.ServeHTTP(weakRec, weakReq)
+	if weakRec.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 on weak ETag, got %d", weakRec.Code)
+	}
+
+	// 10. HEAD /opds sets Content-Length and sends empty body.
+	headReq := httptest.NewRequest(http.MethodHead, "/opds", nil)
+	headReq.SetBasicAuth("alice", "friend-strong-pass!")
+	headRec := httptest.NewRecorder()
+	srv.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK || headRec.Header().Get("Content-Length") == "" || headRec.Body.Len() != 0 {
+		t.Fatalf("HEAD /opds = %d cl=%q body=%d", headRec.Code, headRec.Header().Get("Content-Length"), headRec.Body.Len())
+	}
+
+	// 11. Missing underlying EPUB or cover must NOT leak Content-Disposition or max-age=3600 on 404.
+	_ = store.DeleteObject(ctx, book.File.Object)
+	_ = store.DeleteObject(ctx, book.Cover.FullObject)
+	missDL := authedGet("/opds/books/" + book.ID + "/download")
+	if missDL.Code != http.StatusNotFound || missDL.Header().Get("Content-Disposition") != "" {
+		t.Fatalf("missing EPUB 404 leaked headers: code=%d cd=%q", missDL.Code, missDL.Header().Get("Content-Disposition"))
+	}
+	missCov := authedGet("/opds/books/" + book.ID + "/cover")
+	if missCov.Code != http.StatusNotFound || strings.Contains(missCov.Header().Get("Cache-Control"), "max-age") {
+		t.Fatalf("missing cover 404 leaked cache header: code=%d cc=%q", missCov.Code, missCov.Header().Get("Cache-Control"))
+	}
 }

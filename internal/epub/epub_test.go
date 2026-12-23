@@ -227,3 +227,41 @@ func TestParseRejectsNaNAndInfSeriesIndex(t *testing.T) {
 		t.Fatalf("expected NaN series index to be ignored (0), got %v", meta.SeriesIndex)
 	}
 }
+
+func TestParseURIEncodedOPFAndCoverPaths(t *testing.T) {
+	opf := `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Encoded Paths Book</dc:title>
+  </metadata>
+  <manifest>
+    <item id="cov" href="My%20Images/Book%20Cover.png" media-type="image/png" properties="cover-image"/>
+  </manifest>
+</package>`
+
+	// container.xml references percent-encoded "My%20Book/content.opf", while ZIP stores unescaped names.
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	add := func(name string, data []byte) {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write(data)
+	}
+	add("mimetype", []byte("application/epub+zip"))
+	add("META-INF/container.xml", []byte(`<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="My%20Book/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`))
+	add("My Book/content.opf", []byte(opf))
+	add("My Book/My Images/Book Cover.png", makeTestPNG(t, 200, 300))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	meta, err := ParseBytes(buf.Bytes())
+	if err != nil {
+		t.Fatalf("ParseBytes with percent-encoded paths failed: %v", err)
+	}
+	if meta.Title != "Encoded Paths Book" || len(meta.CoverJPEG) == 0 {
+		t.Fatalf("expected title and cover extracted, got title=%q coverLen=%d", meta.Title, len(meta.CoverJPEG))
+	}
+}

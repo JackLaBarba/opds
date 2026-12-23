@@ -19,16 +19,23 @@
 
   <div class="detail-info-col">
     {{if .Book.Series}}
-    <a class="detail-series" href="/series/{{pathEscape (slugify .Book.Series)}}">
+    {{$seriesSlug := slugify .Book.Series}}
+    {{if $seriesSlug}}
+    <a class="detail-series" href="/series/{{pathEscape $seriesSlug}}">
       {{.Book.Series}}{{if gt .Book.SeriesIndex 0.0}} · Book #{{formatIndex .Book.SeriesIndex}}{{end}}
     </a>
+    {{else}}
+    <span class="detail-series">
+      {{.Book.Series}}{{if gt .Book.SeriesIndex 0.0}} · Book #{{formatIndex .Book.SeriesIndex}}{{end}}
+    </span>
+    {{end}}
     {{end}}
 
     <h1 class="detail-title">{{.Book.Title}}</h1>
 
     {{if .Book.Authors}}
     <p class="detail-authors">
-      by {{range $i, $a := .Book.Authors}}{{if $i}}, {{end}}<a href="/authors/{{pathEscape (authorSlug $a)}}">{{$a.Name}}</a>{{end}}
+      by {{range $i, $a := .Book.Authors}}{{if $i}}, {{end}}{{$aSlug := authorSlug $a}}{{if $aSlug}}<a href="/authors/{{pathEscape $aSlug}}">{{$a.Name}}</a>{{else}}<span>{{$a.Name}}</span>{{end}}{{end}}
     </p>
     {{end}}
 
@@ -52,7 +59,12 @@
     {{if .Book.Tags}}
     <div class="tag-list" aria-label="Tags">
       {{range .Book.Tags}}
-      <a class="tag-pill" href="/tags/{{pathEscape (slugify .)}}">{{.}}</a>
+      {{$tSlug := slugify .}}
+      {{if $tSlug}}
+      <a class="tag-pill" href="/tags/{{pathEscape $tSlug}}">{{.}}</a>
+      {{else}}
+      <span class="tag-pill">{{.}}</span>
+      {{end}}
       {{end}}
     </div>
     {{end}}

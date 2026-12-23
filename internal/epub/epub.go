@@ -15,6 +15,7 @@ import (
 	_ "image/png"
 	"io"
 	"math"
+	"net/url"
 	"os"
 	"path"
 	"regexp"
@@ -108,16 +109,16 @@ func ParseReaderAt(r io.ReaderAt, size int64) (*Metadata, error) {
 
 	files := make(map[string]*zip.File, len(zr.File))
 	for _, zf := range zr.File {
-		files[path.Clean(zf.Name)] = zf
+		files[normalizeZipPath(zf.Name)] = zf
 	}
 
-	opfPath, err := findOPFPath(files)
+	opfRef, err := findOPFPath(files)
 	if err != nil {
 		return nil, err
 	}
-	opfFile, ok := files[path.Clean(opfPath)]
+	opfKey, opfFile, ok := lookupZipEntry(files, "", opfRef)
 	if !ok {
-		return nil, fmt.Errorf("opf file %q missing from archive", opfPath)
+		return nil, fmt.Errorf("opf file %q missing from archive", opfRef)
 	}
 
 	opfBytes, err := readZipFile(opfFile, maxXMLBytes)
@@ -134,9 +135,11 @@ func ParseReaderAt(r io.ReaderAt, size int64) (*Metadata, error) {
 
 	// Extract and normalize cover image if present.
 	if coverHref := findCoverHref(pkg); coverHref != "" {
-		opfDir := path.Dir(opfPath)
-		resolved := path.Clean(path.Join(opfDir, coverHref))
-		if coverZF, ok := files[resolved]; ok {
+		opfDir := path.Dir(opfKey)
+		if opfDir == "." {
+			opfDir = ""
+		}
+		if _, coverZF, ok := lookupZipEntry(files, opfDir, coverHref); ok {
 			if raw, err := readZipFile(coverZF, maxCoverBytes); err == nil {
 				if full, thumb, err := normalizeCover(raw); err == nil {
 					meta.CoverJPEG = full
@@ -147,6 +150,41 @@ func ParseReaderAt(r io.ReaderAt, size int64) (*Metadata, error) {
 	}
 
 	return meta, nil
+}
+
+func normalizeZipPath(p string) string {
+	p = strings.ReplaceAll(p, "\\", "/")
+	p = path.Clean(p)
+	p = strings.TrimPrefix(p, "/")
+	if p == "." {
+		return ""
+	}
+	return p
+}
+
+// lookupZipEntry resolves an EPUB URI reference (which may be percent-encoded or contain ?/#).
+func lookupZipEntry(files map[string]*zip.File, baseDir, rawRef string) (string, *zip.File, bool) {
+	ref := strings.TrimSpace(rawRef)
+	if idx := strings.IndexAny(ref, "?#"); idx >= 0 {
+		ref = ref[:idx]
+	}
+	ref = strings.ReplaceAll(ref, "\\", "/")
+	candidates := []string{ref}
+	if unescaped, err := url.PathUnescape(ref); err == nil && unescaped != ref {
+		candidates = append(candidates, unescaped)
+	}
+	for _, c := range candidates {
+		var joined string
+		if strings.HasPrefix(c, "/") || baseDir == "" {
+			joined = normalizeZipPath(c)
+		} else {
+			joined = normalizeZipPath(path.Join(baseDir, c))
+		}
+		if zf, ok := files[joined]; ok {
+			return joined, zf, true
+		}
+	}
+	return "", nil, false
 }
 
 type containerXML struct {

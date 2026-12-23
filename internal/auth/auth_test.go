@@ -233,3 +233,38 @@ func TestCredentialKeyUnambiguous(t *testing.T) {
 		t.Fatalf("expected distinct credential keys for different username/password splits")
 	}
 }
+
+func TestNonIPForwardedFallbackAndDeadlineTimeout(t *testing.T) {
+	a, err := NewAuthenticator(Config{
+		StaticUsers:      NewUsersFile(),
+		TrustedProxyHops: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/opds", nil)
+	req.RemoteAddr = "198.51.100.42:443"
+	req.Header.Set("X-Forwarded-For", "not-an-ip\r\nspoof")
+	if got := a.clientRateLimitKey(req); got != "198.51.100.42" {
+		t.Fatalf("expected fallback to RemoteAddr 198.51.100.42, got %q", got)
+	}
+
+	// Expired request deadline while hashSem is busy must return 408 (not implicit 200).
+	a.hashSem <- struct{}{}
+	a.hashSem <- struct{}{}
+	defer func() { <-a.hashSem; <-a.hashSem }()
+
+	handler := a.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	dlReq := httptest.NewRequest(http.MethodGet, "/opds", nil).WithContext(ctx)
+	dlReq.RemoteAddr = "198.51.100.43:443"
+	dlReq.SetBasicAuth("alice", "super-secret-pass1!")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, dlReq)
+	if rec.Code != http.StatusRequestTimeout {
+		t.Fatalf("expected 408 on expired deadline, got %d", rec.Code)
+	}
+}

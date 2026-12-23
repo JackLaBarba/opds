@@ -166,6 +166,9 @@ func (c *Catalog) Authors() []GroupSummary {
 
 // BooksByAuthorSlug returns all books for the given author slug, sorted by title.
 func (c *Catalog) BooksByAuthorSlug(slug string) (string, []Book) {
+	if strings.TrimSpace(slug) == "" {
+		return "", nil
+	}
 	var authorName string
 	var out []Book
 	for _, b := range c.Books {
@@ -203,6 +206,9 @@ func (c *Catalog) SeriesList() []GroupSummary {
 			continue
 		}
 		slug := Slugify(name)
+		if slug == "" {
+			continue
+		}
 		g, ok := m[slug]
 		if !ok {
 			g = &GroupSummary{
@@ -223,6 +229,9 @@ func (c *Catalog) SeriesList() []GroupSummary {
 
 // BooksBySeriesSlug returns all books in a series ordered by series index then title.
 func (c *Catalog) BooksBySeriesSlug(slug string) (string, []Book) {
+	if strings.TrimSpace(slug) == "" {
+		return "", nil
+	}
 	var seriesName string
 	var out []Book
 	for _, b := range c.Books {
@@ -284,6 +293,9 @@ func (c *Catalog) Tags() []GroupSummary {
 
 // BooksByTagSlug returns all books matching a tag slug, sorted by title.
 func (c *Catalog) BooksByTagSlug(slug string) (string, []Book) {
+	if strings.TrimSpace(slug) == "" {
+		return "", nil
+	}
 	var tagName string
 	var out []Book
 	for _, b := range c.Books {

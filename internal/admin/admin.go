@@ -219,7 +219,7 @@ func RemoveBook(ctx context.Context, store storage.Store, bookID string) (*catal
 }
 
 // RebuildIndex scans books/ in storage, re-parses every EPUB, regenerates missing covers,
-// and writes a fresh catalog.json.
+// and writes a fresh catalog.json. Works even if the existing catalog.json is corrupted.
 func RebuildIndex(ctx context.Context, store storage.Store) (*catalog.Catalog, error) {
 	existingByObj := make(map[string]catalog.Book)
 	var existingGen int64
@@ -229,7 +229,12 @@ func RebuildIndex(ctx context.Context, store storage.Store) (*catalog.Catalog, e
 			existingByObj[b.File.Object] = b
 		}
 	} else if !errors.Is(err, storage.ErrNotFound) {
-		return nil, fmt.Errorf("read existing catalog: %w", err)
+		fmt.Fprintf(os.Stderr, "warning: existing catalog.json could not be parsed (%v); rebuilding from scratch\n", err)
+		gen, genErr := store.CatalogGeneration(ctx)
+		if genErr != nil && !errors.Is(genErr, storage.ErrNotFound) {
+			return nil, fmt.Errorf("stat existing catalog: %w", genErr)
+		}
+		existingGen = gen
 	}
 
 	keys, err := store.ListPrefix(ctx, "books/")
@@ -237,6 +242,7 @@ func RebuildIndex(ctx context.Context, store storage.Store) (*catalog.Catalog, e
 		return nil, fmt.Errorf("list books/: %w", err)
 	}
 
+	usedIDs := make(map[string]bool)
 	rebuilt := catalog.NewEmpty()
 	for _, key := range keys {
 		if !strings.HasSuffix(strings.ToLower(key), ".epub") {
@@ -247,20 +253,21 @@ func RebuildIndex(ctx context.Context, store storage.Store) (*catalog.Catalog, e
 			return nil, err
 		}
 
-		// Preserve existing ID and AddedAt if present, or infer validated ID from books/<id>/...
+		// Preserve existing ID and AddedAt if present and unused, or infer validated unused ID from books/<id>/...
 		id := ""
 		addedAt := time.Now().UTC()
-		if prev, ok := existingByObj[key]; ok && isValidBookID(prev.ID) {
+		if prev, ok := existingByObj[key]; ok && isValidBookID(prev.ID) && !usedIDs[prev.ID] {
 			id = prev.ID
 			addedAt = prev.AddedAt
 		} else {
 			parts := strings.Split(path.Clean(key), "/")
-			if len(parts) >= 3 && parts[0] == "books" && isValidBookID(parts[1]) {
+			if len(parts) >= 3 && parts[0] == "books" && isValidBookID(parts[1]) && !usedIDs[parts[1]] {
 				id = parts[1]
 			} else {
 				id = catalog.NewID()
 			}
 		}
+		usedIDs[id] = true
 
 		book := catalog.Book{
 			ID:          id,

@@ -51,9 +51,11 @@ func main() {
 	cache.SetLogger(logger)
 
 	webHandler, err := web.NewHandler(web.Config{
-		Title:        title,
-		CatalogCache: cache,
-		Logger:       logger,
+		Title:            title,
+		PublicBaseURL:    os.Getenv("OPDS_PUBLIC_URL"),
+		TrustedProxyHops: trustedProxyHops,
+		CatalogCache:     cache,
+		Logger:           logger,
 	})
 	if err != nil {
 		logger.Error("failed to initialize web ui", "err", err)

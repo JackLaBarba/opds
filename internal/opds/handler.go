@@ -153,7 +153,7 @@ func (s *Server) handleRootFeed(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeXML(w, MimeNavigation, BuildRootFeed(s.title, cat))
+	writeXML(w, r, MimeNavigation, BuildRootFeed(s.title, cat))
 }
 
 func (s *Server) handleAllBooks(w http.ResponseWriter, r *http.Request) {
@@ -162,7 +162,7 @@ func (s *Server) handleAllBooks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	feed := BuildAcquisitionFeed("urn:opds:all", "All Books", "/opds/all", nil, cat.AllSorted(), parsePage(r), s.pageSize, cat.UpdatedAt)
-	writeXML(w, MimeAcquisition, feed)
+	writeXML(w, r, MimeAcquisition, feed)
 }
 
 func (s *Server) handleRecentBooks(w http.ResponseWriter, r *http.Request) {
@@ -171,7 +171,7 @@ func (s *Server) handleRecentBooks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	feed := BuildAcquisitionFeed("urn:opds:recent", "Recently Added", "/opds/recent", nil, cat.Recent(), parsePage(r), s.pageSize, cat.UpdatedAt)
-	writeXML(w, MimeAcquisition, feed)
+	writeXML(w, r, MimeAcquisition, feed)
 }
 
 func (s *Server) handleAuthors(w http.ResponseWriter, r *http.Request) {
@@ -180,7 +180,7 @@ func (s *Server) handleAuthors(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	feed := BuildGroupNavFeed("urn:opds:authors", "Authors", "/opds/authors", "/opds/authors", cat.Authors(), cat.UpdatedAt)
-	writeXML(w, MimeNavigation, feed)
+	writeXML(w, r, MimeNavigation, feed)
 }
 
 func (s *Server) handleAuthorBooks(w http.ResponseWriter, r *http.Request) {
@@ -196,7 +196,7 @@ func (s *Server) handleAuthorBooks(w http.ResponseWriter, r *http.Request) {
 	}
 	href := "/opds/authors/" + url.PathEscape(slug)
 	feed := BuildAcquisitionFeed("urn:opds:author:"+slug, name, href, nil, books, parsePage(r), s.pageSize, cat.UpdatedAt)
-	writeXML(w, MimeAcquisition, feed)
+	writeXML(w, r, MimeAcquisition, feed)
 }
 
 func (s *Server) handleSeries(w http.ResponseWriter, r *http.Request) {
@@ -205,7 +205,7 @@ func (s *Server) handleSeries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	feed := BuildGroupNavFeed("urn:opds:series", "Series", "/opds/series", "/opds/series", cat.SeriesList(), cat.UpdatedAt)
-	writeXML(w, MimeNavigation, feed)
+	writeXML(w, r, MimeNavigation, feed)
 }
 
 func (s *Server) handleSeriesBooks(w http.ResponseWriter, r *http.Request) {
@@ -221,7 +221,7 @@ func (s *Server) handleSeriesBooks(w http.ResponseWriter, r *http.Request) {
 	}
 	href := "/opds/series/" + url.PathEscape(slug)
 	feed := BuildAcquisitionFeed("urn:opds:series:"+slug, name, href, nil, books, parsePage(r), s.pageSize, cat.UpdatedAt)
-	writeXML(w, MimeAcquisition, feed)
+	writeXML(w, r, MimeAcquisition, feed)
 }
 
 func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
@@ -230,7 +230,7 @@ func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	feed := BuildGroupNavFeed("urn:opds:tags", "Tags", "/opds/tags", "/opds/tags", cat.Tags(), cat.UpdatedAt)
-	writeXML(w, MimeNavigation, feed)
+	writeXML(w, r, MimeNavigation, feed)
 }
 
 func (s *Server) handleTagBooks(w http.ResponseWriter, r *http.Request) {
@@ -246,11 +246,11 @@ func (s *Server) handleTagBooks(w http.ResponseWriter, r *http.Request) {
 	}
 	href := "/opds/tags/" + url.PathEscape(slug)
 	feed := BuildAcquisitionFeed("urn:opds:tag:"+slug, name, href, nil, books, parsePage(r), s.pageSize, cat.UpdatedAt)
-	writeXML(w, MimeAcquisition, feed)
+	writeXML(w, r, MimeAcquisition, feed)
 }
 
-func (s *Server) handleOpenSearch(w http.ResponseWriter, _ *http.Request) {
-	writeXML(w, MimeOpenSearch, BuildOpenSearch(s.title))
+func (s *Server) handleOpenSearch(w http.ResponseWriter, r *http.Request) {
+	writeXML(w, r, MimeOpenSearch, BuildOpenSearch(s.title))
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -272,7 +272,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		title = fmt.Sprintf("Search: %s", q)
 	}
 	feed := BuildAcquisitionFeed("urn:opds:search:"+url.QueryEscape(q), title, "/opds/search", qv, books, parsePage(r), s.pageSize, cat.UpdatedAt)
-	writeXML(w, MimeAcquisition, feed)
+	writeXML(w, r, MimeAcquisition, feed)
 }
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
@@ -294,9 +294,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	if mimeType == "" {
 		mimeType = "application/epub+zip"
 	}
-	w.Header().Set("Content-Disposition", contentDisposition(filename))
-	w.Header().Set("Cache-Control", "private, no-store")
-	sentBytes := s.streamObject(w, r, book.File.Object, mimeType)
+	sentBytes := s.streamObject(w, r, book.File.Object, mimeType, "private, no-store", contentDisposition(filename))
 	if r.Method == http.MethodGet && sentBytes > 0 {
 		s.logger.Info("book downloaded",
 			"username", auth.UsernameFromContext(r.Context()),
@@ -328,27 +326,28 @@ func (s *Server) handleCover(thumb bool) http.HandlerFunc {
 		if mimeType == "" {
 			mimeType = "image/jpeg"
 		}
-		w.Header().Set("Cache-Control", "private, max-age=3600")
-		s.streamObject(w, r, key, mimeType)
+		s.streamObject(w, r, key, mimeType, "private, max-age=3600", "")
 	}
 }
 
-func (s *Server) streamObject(w http.ResponseWriter, r *http.Request, key, fallbackMime string) int64 {
+func (s *Server) streamObject(w http.ResponseWriter, r *http.Request, key, fallbackMime, cacheControl, disposition string) int64 {
 	// Fast single-op path for plain full GET without conditional ETag or Range headers.
-	if r.Method == http.MethodGet && r.Header.Get("Range") == "" && r.Header.Get("If-None-Match") == "" {
+	if r.Method == http.MethodGet && r.Header.Get("Range") == "" && len(r.Header.Values("If-None-Match")) == 0 {
 		rc, meta, err := s.store.OpenObject(r.Context(), key, 0, -1)
 		if errors.Is(err, storage.ErrNotFound) {
+			w.Header().Set("Cache-Control", "private, no-store")
 			http.NotFound(w, r)
 			return 0
 		}
 		if err != nil {
 			s.logger.Error("open object failed", "key", key, "err", err)
+			w.Header().Set("Cache-Control", "private, no-store")
 			http.Error(w, "Storage error", http.StatusInternalServerError)
 			return 0
 		}
 		defer rc.Close()
 
-		setObjectHeaders(w, meta, fallbackMime)
+		setObjectHeaders(w, meta, fallbackMime, cacheControl, disposition)
 		w.Header().Set("Content-Length", strconv.FormatInt(meta.Size, 10))
 		w.WriteHeader(http.StatusOK)
 		n, _ := io.Copy(w, rc)
@@ -357,17 +356,22 @@ func (s *Server) streamObject(w http.ResponseWriter, r *http.Request, key, fallb
 
 	meta, err := s.store.ObjectMeta(r.Context(), key)
 	if errors.Is(err, storage.ErrNotFound) {
+		w.Header().Set("Cache-Control", "private, no-store")
 		http.NotFound(w, r)
 		return 0
 	}
 	if err != nil {
 		s.logger.Error("stat object failed", "key", key, "err", err)
+		w.Header().Set("Cache-Control", "private, no-store")
 		http.Error(w, "Storage error", http.StatusInternalServerError)
 		return 0
 	}
 
-	setObjectHeaders(w, meta, fallbackMime)
-	if meta.ETag != "" && matchETag(r.Header.Get("If-None-Match"), meta.ETag) {
+	if meta.ETag != "" && matchIfNoneMatch(r.Header.Values("If-None-Match"), meta.ETag) {
+		w.Header().Set("ETag", meta.ETag)
+		if cacheControl != "" {
+			w.Header().Set("Cache-Control", cacheControl)
+		}
 		w.WriteHeader(http.StatusNotModified)
 		return 0
 	}
@@ -375,10 +379,12 @@ func (s *Server) streamObject(w http.ResponseWriter, r *http.Request, key, fallb
 	offset := int64(0)
 	length := meta.Size
 	statusCode := http.StatusOK
+	contentRange := ""
 
 	if rangeHdr := r.Header.Get("Range"); rangeHdr != "" && meta.Size > 0 {
 		start, end, ok := parseSingleRange(rangeHdr, meta.Size)
 		if !ok {
+			w.Header().Set("Cache-Control", "private, no-store")
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", meta.Size))
 			http.Error(w, "Requested Range Not Satisfiable", http.StatusRequestedRangeNotSatisfiable)
 			return 0
@@ -386,33 +392,44 @@ func (s *Server) streamObject(w http.ResponseWriter, r *http.Request, key, fallb
 		offset = start
 		length = end - start + 1
 		statusCode = http.StatusPartialContent
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, meta.Size))
+		contentRange = fmt.Sprintf("bytes %d-%d/%d", start, end, meta.Size)
 	}
 
-	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 	if r.Method == http.MethodHead {
+		setObjectHeaders(w, meta, fallbackMime, cacheControl, disposition)
+		if contentRange != "" {
+			w.Header().Set("Content-Range", contentRange)
+		}
+		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 		w.WriteHeader(statusCode)
 		return 0
 	}
 
 	rc, _, err := s.store.OpenObject(r.Context(), key, offset, length)
 	if errors.Is(err, storage.ErrNotFound) {
+		w.Header().Set("Cache-Control", "private, no-store")
 		http.NotFound(w, r)
 		return 0
 	}
 	if err != nil {
 		s.logger.Error("open object failed", "key", key, "err", err)
+		w.Header().Set("Cache-Control", "private, no-store")
 		http.Error(w, "Storage error", http.StatusInternalServerError)
 		return 0
 	}
 	defer rc.Close()
 
+	setObjectHeaders(w, meta, fallbackMime, cacheControl, disposition)
+	if contentRange != "" {
+		w.Header().Set("Content-Range", contentRange)
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 	w.WriteHeader(statusCode)
 	n, _ := io.Copy(w, rc)
 	return n
 }
 
-func setObjectHeaders(w http.ResponseWriter, meta storage.ObjectMeta, fallbackMime string) {
+func setObjectHeaders(w http.ResponseWriter, meta storage.ObjectMeta, fallbackMime, cacheControl, disposition string) {
 	ct := fallbackMime
 	if ct == "" {
 		ct = meta.ContentType
@@ -426,22 +443,34 @@ func setObjectHeaders(w http.ResponseWriter, meta storage.ObjectMeta, fallbackMi
 	if !meta.Updated.IsZero() {
 		w.Header().Set("Last-Modified", meta.Updated.UTC().Format(http.TimeFormat))
 	}
+	if cacheControl != "" {
+		w.Header().Set("Cache-Control", cacheControl)
+	}
+	if disposition != "" {
+		w.Header().Set("Content-Disposition", disposition)
+	}
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Accept-Ranges", "bytes")
 }
 
-func writeXML(w http.ResponseWriter, contentType string, v any) {
+func writeXML(w http.ResponseWriter, r *http.Request, contentType string, v any) {
 	body, err := xml.MarshalIndent(v, "", "  ")
 	if err != nil {
 		http.Error(w, "XML serialization error", http.StatusInternalServerError)
 		return
 	}
+	payload := make([]byte, 0, len(xml.Header)+len(body)+1)
+	payload = append(payload, xml.Header...)
+	payload = append(payload, body...)
+	payload = append(payload, '\n')
+
 	w.Header().Set("Content-Type", contentType+"; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(xml.Header))
-	_, _ = w.Write(body)
-	_, _ = w.Write([]byte("\n"))
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(payload)
+	}
 }
 
 func parsePage(r *http.Request) int {
@@ -494,19 +523,29 @@ func parseSingleRange(header string, size int64) (start, end int64, ok bool) {
 	return s, e, true
 }
 
-func matchETag(ifNoneMatch, etag string) bool {
-	if ifNoneMatch == "" {
+// matchIfNoneMatch performs RFC 9110 §13.1.2 weak ETag comparison across all If-None-Match headers.
+func matchIfNoneMatch(headerValues []string, etag string) bool {
+	if len(headerValues) == 0 || etag == "" {
 		return false
 	}
-	if strings.TrimSpace(ifNoneMatch) == "*" {
-		return true
-	}
-	for _, part := range strings.Split(ifNoneMatch, ",") {
-		if strings.TrimSpace(part) == etag {
-			return true
+	target := stripWeakETagPrefix(etag)
+	for _, hdr := range headerValues {
+		for _, part := range strings.Split(hdr, ",") {
+			tag := strings.TrimSpace(part)
+			if tag == "*" || (tag != "" && stripWeakETagPrefix(tag) == target) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func stripWeakETagPrefix(tag string) string {
+	tag = strings.TrimSpace(tag)
+	if strings.HasPrefix(tag, "W/") || strings.HasPrefix(tag, "w/") {
+		return strings.TrimSpace(tag[2:])
+	}
+	return tag
 }
 
 // contentDisposition builds an RFC 6266 / RFC 5987 compliant attachment header.

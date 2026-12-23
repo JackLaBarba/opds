@@ -70,8 +70,9 @@ func setupTestServer(t *testing.T) (*opds.Server, *catalog.Book) {
 
 	cache := catalog.NewCache(store, storage.ErrNotFound, time.Second)
 	webHandler, err := web.NewHandler(web.Config{
-		Title:        "Jack's Library",
-		CatalogCache: cache,
+		Title:            "Jack's Library",
+		TrustedProxyHops: 1,
+		CatalogCache:     cache,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -169,22 +170,43 @@ func TestWebUIAuthCSPContentNegotiationAndXSS(t *testing.T) {
 		t.Fatalf("book detail missing download or cover link")
 	}
 
-	// 5. CSS endpoint serves embedded stylesheet and honors ETag/304.
+	// 5. CSS endpoint serves embedded stylesheet and honors both strong and weak ETag/304.
 	cssRec := authedGet("/static/style.css")
 	if cssRec.Code != http.StatusOK || !strings.HasPrefix(cssRec.Header().Get("Content-Type"), "text/css") {
 		t.Fatalf("GET /static/style.css = %d ct=%q", cssRec.Code, cssRec.Header().Get("Content-Type"))
 	}
 	etag := cssRec.Header().Get("ETag")
-	req304 := httptest.NewRequest(http.MethodGet, "/static/style.css", nil)
-	req304.SetBasicAuth("alice", "strong-web-password!")
-	req304.Header.Set("If-None-Match", etag)
-	rec304 := httptest.NewRecorder()
-	srv.ServeHTTP(rec304, req304)
-	if rec304.Code != http.StatusNotModified {
-		t.Fatalf("expected 304 for matching CSS ETag, got %d", rec304.Code)
+	for _, inm := range []string{etag, "W/" + etag, `"other", W/` + etag} {
+		req304 := httptest.NewRequest(http.MethodGet, "/static/style.css", nil)
+		req304.SetBasicAuth("alice", "strong-web-password!")
+		req304.Header.Set("If-None-Match", inm)
+		rec304 := httptest.NewRecorder()
+		srv.ServeHTTP(rec304, req304)
+		if rec304.Code != http.StatusNotModified {
+			t.Fatalf("expected 304 for If-None-Match %q, got %d", inm, rec304.Code)
+		}
 	}
 
-	// 6. Unknown book ID returns 404.
+	// 6. Malformed Host header falls back to safe relative "/opds".
+	badHostReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	badHostReq.Host = "evil.com/phish?x=1"
+	badHostReq.SetBasicAuth("alice", "strong-web-password!")
+	badHostRec := httptest.NewRecorder()
+	srv.ServeHTTP(badHostRec, badHostReq)
+	if strings.Contains(badHostRec.Body.String(), "evil.com") {
+		t.Fatalf("malformed Host header leaked into rendered OPDS URL")
+	}
+
+	// 7. HEAD / sets Content-Length and sends empty body.
+	headReq := httptest.NewRequest(http.MethodHead, "/", nil)
+	headReq.SetBasicAuth("alice", "strong-web-password!")
+	headRec := httptest.NewRecorder()
+	srv.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK || headRec.Header().Get("Content-Length") == "" || headRec.Body.Len() != 0 {
+		t.Fatalf("HEAD / = %d cl=%q body=%d", headRec.Code, headRec.Header().Get("Content-Length"), headRec.Body.Len())
+	}
+
+	// 8. Unknown book ID returns 404.
 	if r := authedGet("/books/does-not-exist"); r.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown book, got %d", r.Code)
 	}
