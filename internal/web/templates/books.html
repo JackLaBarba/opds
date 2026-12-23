@@ -1,0 +1,47 @@
+{{define "content"}}
+<div class="page-header">
+  <h2 class="page-title">{{.Heading}}</h2>
+  {{if .Subtitle}}<p class="page-subtitle">{{.Subtitle}}</p>{{end}}
+</div>
+
+{{if .Books}}
+<div class="book-grid">
+  {{range .Books}}
+  <article class="book-card">
+    <a class="book-card-link" href="/books/{{pathEscape .ID}}">
+      <div class="cover-frame">
+        {{if .Cover}}
+        <img class="cover-img" src="/opds/books/{{pathEscape .ID}}/thumbnail" alt="Cover of {{.Title}}" loading="lazy">
+        {{else}}
+        <div class="cover-placeholder" aria-hidden="true">
+          <span class="cover-placeholder-title">{{.Title}}</span>
+          <span class="cover-placeholder-author">{{joinAuthors .Authors}}</span>
+        </div>
+        {{end}}
+        {{if and $.ShowSeriesIndex (gt .SeriesIndex 0.0)}}
+        <span class="series-badge">#{{formatIndex .SeriesIndex}}</span>
+        {{end}}
+      </div>
+      <div class="book-meta">
+        <h3 class="book-title">{{.Title}}</h3>
+        <p class="book-author">{{joinAuthors .Authors}}</p>
+      </div>
+    </a>
+  </article>
+  {{end}}
+</div>
+
+{{if gt .TotalPages 1}}
+<nav class="pagination" aria-label="Pagination">
+  {{if .PrevURL}}<a class="page-btn" href="{{.PrevURL}}">← Previous</a>{{end}}
+  <span class="page-info">Page {{.Page}} of {{.TotalPages}}</span>
+  {{if .NextURL}}<a class="page-btn" href="{{.NextURL}}">Next →</a>{{end}}
+</nav>
+{{end}}
+{{else}}
+<div class="empty-state">
+  <h2>No books found</h2>
+  <p>{{if .Query}}No matches for “{{.Query}}”. Try a different title, author, or tag.{{else}}There are no books in this section yet.{{end}}</p>
+</div>
+{{end}}
+{{end}}

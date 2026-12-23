@@ -16,6 +16,11 @@ import (
 	"github.com/JackLaBarba/opds/internal/storage"
 )
 
+// RouteRegistrar mounts optional web UI routes onto the authenticated ServeMux.
+type RouteRegistrar interface {
+	Register(mux *http.ServeMux)
+}
+
 // ServerConfig configures the OPDS HTTP server.
 type ServerConfig struct {
 	Title         string
@@ -23,6 +28,7 @@ type ServerConfig struct {
 	Store         storage.Store
 	CatalogCache  *catalog.Cache
 	Authenticator *auth.Authenticator
+	WebHandler    RouteRegistrar
 	Logger        *slog.Logger
 }
 
@@ -38,7 +44,7 @@ type Server struct {
 }
 
 // NewServer builds the HTTP handler with security headers, public health/robots routes,
-// and Basic Auth-protected OPDS routes.
+// and Basic Auth-protected OPDS (and optional HTML web catalog) routes.
 func NewServer(cfg ServerConfig) *Server {
 	if cfg.Title == "" {
 		cfg.Title = "OPDS Library"
@@ -60,8 +66,11 @@ func NewServer(cfg ServerConfig) *Server {
 	}
 
 	protected := http.NewServeMux()
-	// Root redirects to /opds in v1; future HTML view can mount here without changing /opds/*.
-	protected.HandleFunc("GET /{$}", s.handleRootRedirect)
+	if cfg.WebHandler != nil {
+		cfg.WebHandler.Register(protected)
+	} else {
+		protected.HandleFunc("GET /{$}", s.handleRootRedirect)
+	}
 	protected.HandleFunc("GET /opds", s.handleRootFeed)
 	protected.HandleFunc("GET /opds/{$}", s.handleRootFeed)
 	protected.HandleFunc("GET /opds/all", s.handleAllBooks)

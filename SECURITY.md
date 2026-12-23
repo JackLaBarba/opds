@@ -16,7 +16,7 @@ This OPDS server is designed for hosting a private ebook collection shared with 
   - Unknown usernames execute a constant-time dummy Argon2id check to prevent timing enumeration.
   - Bounded per-IP (IPv4 address / IPv6 `/64` prefix) failure rate limiting, per-IP in-flight concurrency caps, and context-aware Argon2id semaphore timeouts protect the `256Mi` Cloud Run container against DoS.
 - **HTTP & Parser Hardening**:
-  - Security headers on all responses: `Strict-Transport-Security`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: private, no-store` on feeds/downloads/redirects.
+  - Security headers on all responses: `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: private, no-store` on feeds, HTML pages, downloads, and redirects. CSP is `default-src 'none'; frame-ancestors 'none'` on OPDS/API endpoints and `default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'` (zero JavaScript, zero inline styles, auto-escaped `html/template`) on HTML catalog pages.
   - `16 KiB` `MaxHeaderBytes`, `ReadHeaderTimeout`, `IdleTimeout`, and Cloud Run `--concurrency=20` / `--max-instances=2`.
   - EPUB XML parsed with Go `encoding/xml` (immune to XXE/Billion Laughs), bounded zip entry reads, and `image.DecodeConfig` dimension/pixel-flood guards before decoding cover images.
   - Clean staging-only Cloud Run deployments (`deploy/deploy.sh` uploads only the compiled `server` binary and `Procfile`).

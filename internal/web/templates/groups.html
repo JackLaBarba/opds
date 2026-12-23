@@ -1,0 +1,22 @@
+{{define "content"}}
+<div class="page-header">
+  <h2 class="page-title">{{.Heading}}</h2>
+  {{if .Subtitle}}<p class="page-subtitle">{{.Subtitle}}</p>{{end}}
+</div>
+
+{{if .Groups}}
+<div class="group-grid">
+  {{range .Groups}}
+  <a class="group-card" href="{{$.ItemBasePath}}/{{pathEscape .Slug}}">
+    <span class="group-name">{{.Name}}</span>
+    <span class="group-count">{{.Count}}</span>
+  </a>
+  {{end}}
+</div>
+{{else}}
+<div class="empty-state">
+  <h2>Nothing here yet</h2>
+  <p>No {{.Heading}} have been indexed in this library.</p>
+</div>
+{{end}}
+{{end}}

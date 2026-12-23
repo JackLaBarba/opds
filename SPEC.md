@@ -119,10 +119,12 @@ All `/opds/*` endpoints require HTTP Basic Auth and emit valid OPDS 1.2 (`applic
 | `GET /opds/books/{id}/thumbnail` | Image (`image/jpeg`) | Resized thumbnail (~300px wide) for fast catalog browsing |
 | `GET /healthz` | Plain text (`ok`) | Unauthenticated liveness probe returning only `ok` (zero library data) |
 
-### 4.2 Root Path (`GET /`) & Future Browser View
+### 4.2 Browser Web Catalog (`GET /`)
 
-- In v1, the server focuses strictly on **OPDS 1.2 XML**: `GET /` redirects (`302 Found`) to `/opds` (still behind HTTP Basic Auth so unauthenticated requests receive `401 Unauthorized`).
-- Route handling is structured cleanly so an optional lightweight HTML browser view can be added at `/` in a future iteration without changing any `/opds/*` routes.
+- Opening `https://<your-domain>/` in a browser renders a lightweight, zero-JavaScript, server-rendered HTML catalog (`internal/web`) behind the same HTTP Basic Auth:
+  - Responsive book cover grid (`/` All Books, `/recent`, `/authors`, `/series`, `/tags`, `/search?q=...`, `/books/{id}` detail pages with direct EPUB download buttons) with automatic light/dark mode and an expandable OPDS connection guide.
+  - Strict zero-script CSP (`default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`) and Go `html/template` auto-escaping.
+- Content negotiation: if an OPDS client requests `GET /` with `Accept: application/atom+xml` or `application/xml` (without `text/html`), it redirects (`302 Found`) to `/opds`.
 
 ---
 

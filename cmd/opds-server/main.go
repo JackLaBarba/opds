@@ -15,6 +15,7 @@ import (
 	"github.com/JackLaBarba/opds/internal/catalog"
 	"github.com/JackLaBarba/opds/internal/opds"
 	"github.com/JackLaBarba/opds/internal/storage"
+	"github.com/JackLaBarba/opds/internal/web"
 )
 
 func main() {
@@ -49,12 +50,23 @@ func main() {
 	cache := catalog.NewCache(store, storage.ErrNotFound, refreshTTL)
 	cache.SetLogger(logger)
 
+	webHandler, err := web.NewHandler(web.Config{
+		Title:        title,
+		CatalogCache: cache,
+		Logger:       logger,
+	})
+	if err != nil {
+		logger.Error("failed to initialize web ui", "err", err)
+		os.Exit(1)
+	}
+
 	srv := opds.NewServer(opds.ServerConfig{
 		Title:         title,
 		PageSize:      pageSize,
 		Store:         store,
 		CatalogCache:  cache,
 		Authenticator: authenticator,
+		WebHandler:    webHandler,
 		Logger:        logger,
 	})
 

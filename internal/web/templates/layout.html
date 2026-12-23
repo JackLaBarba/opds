@@ -1,0 +1,54 @@
+{{define "layout"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>{{if .PageTitle}}{{.PageTitle}} · {{end}}{{.LibraryTitle}}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container">
+      <div class="header-top">
+        <a class="brand" href="/">
+          <h1 class="brand-title">{{.LibraryTitle}}</h1>
+          <span class="brand-count">{{.TotalBooks}} {{if eq .TotalBooks 1}}book{{else}}books{{end}}</span>
+        </a>
+        <form class="search-form" action="/search" method="get" role="search">
+          <input class="search-input" type="search" name="q" value="{{.Query}}" placeholder="Search title, author, series, tag…" maxlength="256" aria-label="Search library">
+          <button class="search-btn" type="submit">Search</button>
+        </form>
+      </div>
+      <nav class="site-nav" aria-label="Library sections">
+        <a class="nav-link{{if eq .ActiveNav "all"}} active{{end}}" href="/">All Books</a>
+        <a class="nav-link{{if eq .ActiveNav "recent"}} active{{end}}" href="/recent">Recently Added</a>
+        <a class="nav-link{{if eq .ActiveNav "authors"}} active{{end}}" href="/authors">Authors</a>
+        {{if .HasSeries}}<a class="nav-link{{if eq .ActiveNav "series"}} active{{end}}" href="/series">Series</a>{{end}}
+        {{if .HasTags}}<a class="nav-link{{if eq .ActiveNav "tags"}} active{{end}}" href="/tags">Tags</a>{{end}}
+      </nav>
+    </div>
+  </header>
+
+  <main class="site-main">
+    <div class="container">
+      {{template "content" .}}
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <details class="opds-help">
+        <summary>Connect an E-Reader (OPDS 1.2)</summary>
+        <div class="opds-help-body">
+          <p>Add this catalog URL to CrossPoint, KOReader, Moon+ Reader, Cantook, Thorium, PocketBook, or Panels using your same username and password:</p>
+          <p><code class="opds-url-code">{{.OPDSURL}}</code></p>
+          <p><a href="/opds">Open raw OPDS Atom XML feed</a></p>
+        </div>
+      </details>
+      {{if .Username}}<span>Signed in as <strong>{{.Username}}</strong></span>{{end}}
+    </div>
+  </footer>
+</body>
+</html>
+{{end}}

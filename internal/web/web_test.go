@@ -1,0 +1,191 @@
+package web_test
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/JackLaBarba/opds/internal/auth"
+	"github.com/JackLaBarba/opds/internal/catalog"
+	"github.com/JackLaBarba/opds/internal/opds"
+	"github.com/JackLaBarba/opds/internal/storage"
+	"github.com/JackLaBarba/opds/internal/web"
+)
+
+func setupTestServer(t *testing.T) (*opds.Server, *catalog.Book) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	book := catalog.Book{
+		ID:          "01TESTBOOK0000000000000001",
+		Title:       `Dune <script>alert("xss")</script>`,
+		SortTitle:   "Dune",
+		Authors:     []catalog.Author{{Name: "Frank Herbert", SortName: "Herbert, Frank", Slug: "frank-herbert"}},
+		Series:      "Dune Chronicles",
+		SeriesIndex: 1,
+		Summary:     `Arrakis <b>desert</b> planet`,
+		Tags:        []string{"Sci-Fi", "Classic"},
+		Language:    "en",
+		Publisher:   "Chilton",
+		Published:   "1965-08-01",
+		ISBN:        "9780441172719",
+		AddedAt:     time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC),
+		File: catalog.FileInfo{
+			Object:    "books/01TESTBOOK0000000000000001/dune.epub",
+			Filename:  "Dune - Frank Herbert.epub",
+			MimeType:  "application/epub+zip",
+			SizeBytes: 2_500_000,
+		},
+		Cover: &catalog.CoverInfo{
+			FullObject:  "covers/01TESTBOOK0000000000000001/cover.jpg",
+			ThumbObject: "covers/01TESTBOOK0000000000000001/thumb.jpg",
+			MimeType:    "image/jpeg",
+		},
+	}
+
+	cat := catalog.NewEmpty()
+	cat.Books = append(cat.Books, book)
+	if _, err := store.WriteCatalog(ctx, cat, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	hash, err := auth.HashPassword("strong-web-password!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uf := auth.NewUsersFile()
+	uf.Users["alice"] = auth.UserEntry{Hash: hash, CreatedAt: time.Now().UTC()}
+	authenticator, err := auth.NewAuthenticator(auth.Config{StaticUsers: uf})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cache := catalog.NewCache(store, storage.ErrNotFound, time.Second)
+	webHandler, err := web.NewHandler(web.Config{
+		Title:        "Jack's Library",
+		CatalogCache: cache,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := opds.NewServer(opds.ServerConfig{
+		Title:         "Jack's Library",
+		Store:         store,
+		CatalogCache:  cache,
+		Authenticator: authenticator,
+		WebHandler:    webHandler,
+	})
+	return srv, &book
+}
+
+func TestWebUIAuthCSPContentNegotiationAndXSS(t *testing.T) {
+	srv, book := setupTestServer(t)
+
+	// 1. All HTML & static routes require Basic Auth.
+	for _, p := range []string{"/", "/recent", "/authors", "/series", "/tags", "/search?q=dune", "/books/" + book.ID, "/static/style.css"} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated GET %s = %d, want 401", p, rec.Code)
+		}
+	}
+
+	// 2. OPDS client requesting Accept: application/atom+xml at / still redirects to /opds.
+	opdsReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	opdsReq.Header.Set("Accept", "application/atom+xml")
+	opdsReq.SetBasicAuth("alice", "strong-web-password!")
+	opdsRec := httptest.NewRecorder()
+	srv.ServeHTTP(opdsRec, opdsReq)
+	if opdsRec.Code != http.StatusFound || opdsRec.Header().Get("Location") != "/opds" {
+		t.Fatalf("OPDS Accept at / = %d loc=%q, want 302 -> /opds", opdsRec.Code, opdsRec.Header().Get("Location"))
+	}
+
+	authedGet := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = "jacks-opds.cloud.run"
+		req.Header.Set("Accept", "text/html,application/xhtml+xml")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.SetBasicAuth("alice", "strong-web-password!")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 3. Home page renders escaped HTML, strict zero-script CSP, private Cache-Control, and OPDS URL.
+	rec := authedGet("/")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / = %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "private, no-store" {
+		t.Fatalf("Cache-Control = %q", cc)
+	}
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "default-src 'none'") || !strings.Contains(csp, "style-src 'self'") || strings.Contains(csp, "script-src") {
+		t.Fatalf("unexpected CSP: %q", csp)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "<script>alert") {
+		t.Fatalf("XSS payload was not HTML-escaped in response")
+	}
+	if !strings.Contains(body, "https://jacks-opds.cloud.run/opds") {
+		t.Fatalf("expected OPDS URL in footer disclosure")
+	}
+
+	// 4. All browsing pages & book detail render 200 OK with expected links.
+	for _, p := range []string{
+		"/recent",
+		"/authors",
+		"/authors/frank-herbert",
+		"/series",
+		"/series/dune-chronicles",
+		"/tags",
+		"/tags/sci-fi",
+		"/search?q=herbert",
+		"/books/" + book.ID,
+	} {
+		r := authedGet(p)
+		if r.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d", p, r.Code)
+		}
+		if strings.Contains(r.Body.String(), "<script>alert") {
+			t.Fatalf("unescaped XSS on %s", p)
+		}
+	}
+
+	detail := authedGet("/books/" + book.ID).Body.String()
+	if !strings.Contains(detail, "/opds/books/"+book.ID+"/download") || !strings.Contains(detail, "/opds/books/"+book.ID+"/cover") {
+		t.Fatalf("book detail missing download or cover link")
+	}
+
+	// 5. CSS endpoint serves embedded stylesheet and honors ETag/304.
+	cssRec := authedGet("/static/style.css")
+	if cssRec.Code != http.StatusOK || !strings.HasPrefix(cssRec.Header().Get("Content-Type"), "text/css") {
+		t.Fatalf("GET /static/style.css = %d ct=%q", cssRec.Code, cssRec.Header().Get("Content-Type"))
+	}
+	etag := cssRec.Header().Get("ETag")
+	req304 := httptest.NewRequest(http.MethodGet, "/static/style.css", nil)
+	req304.SetBasicAuth("alice", "strong-web-password!")
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	srv.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 for matching CSS ETag, got %d", rec304.Code)
+	}
+
+	// 6. Unknown book ID returns 404.
+	if r := authedGet("/books/does-not-exist"); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown book, got %d", r.Code)
+	}
+}

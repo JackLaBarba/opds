@@ -6,7 +6,8 @@ See [SPEC.md](SPEC.md) for the full architecture, security model, and cost break
 
 ## Features
 
-- **OPDS 1.2 Atom XML** feeds compatible with KOReader, Moon+ Reader, Cantook (Aldiko), Thorium, PocketBook, Panels, FBReader, Calibre, and more:
+- **Browser Web Catalog (`/`)**: Lightweight, zero-JavaScript, server-rendered HTML library interface (responsive cover grid, book detail pages, search, author/series/tag browsing, automatic dark mode, and direct EPUB downloads for laptops/phones).
+- **OPDS 1.2 Atom XML** feeds (`/opds`) compatible with CrossPoint, KOReader, Moon+ Reader, Cantook (Aldiko), Thorium, PocketBook, Panels, FBReader, Calibre, and more:
   - Root navigation (`/opds`), All Books (`/opds/all`), Recently Added (`/opds/recent`), Authors (`/opds/authors`), Series (`/opds/series`), Tags (`/opds/tags`), and OpenSearch (`/opds/opensearch.xml` + `/opds/search?q=...`).
   - Streaming EPUB downloads with `ETag` and HTTP `Range` support.
   - Pre-extracted JPEG covers and 300px thumbnails.

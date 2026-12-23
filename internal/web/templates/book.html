@@ -1,0 +1,61 @@
+{{define "content"}}
+<div class="breadcrumb">
+  <a href="/">← Back to All Books</a>
+</div>
+
+<article class="detail-layout">
+  <div class="detail-cover-col">
+    <div class="cover-frame">
+      {{if .Book.Cover}}
+      <img class="cover-img" src="/opds/books/{{pathEscape .Book.ID}}/cover" alt="Cover of {{.Book.Title}}">
+      {{else}}
+      <div class="cover-placeholder" aria-hidden="true">
+        <span class="cover-placeholder-title">{{.Book.Title}}</span>
+        <span class="cover-placeholder-author">{{joinAuthors .Book.Authors}}</span>
+      </div>
+      {{end}}
+    </div>
+  </div>
+
+  <div class="detail-info-col">
+    {{if .Book.Series}}
+    <a class="detail-series" href="/series/{{pathEscape (slugify .Book.Series)}}">
+      {{.Book.Series}}{{if gt .Book.SeriesIndex 0.0}} · Book #{{formatIndex .Book.SeriesIndex}}{{end}}
+    </a>
+    {{end}}
+
+    <h1 class="detail-title">{{.Book.Title}}</h1>
+
+    {{if .Book.Authors}}
+    <p class="detail-authors">
+      by {{range $i, $a := .Book.Authors}}{{if $i}}, {{end}}<a href="/authors/{{pathEscape (authorSlug $a)}}">{{$a.Name}}</a>{{end}}
+    </p>
+    {{end}}
+
+    <div class="detail-actions">
+      <a class="btn-primary" href="/opds/books/{{pathEscape .Book.ID}}/download">Download EPUB</a>
+      <span class="file-size-note">EPUB · {{formatBytes .Book.File.SizeBytes}}</span>
+    </div>
+
+    {{if .Book.Summary}}
+    <p class="detail-summary">{{.Book.Summary}}</p>
+    {{end}}
+
+    <dl class="meta-dl">
+      {{if .Book.Publisher}}<div><dt>Publisher</dt><dd>{{.Book.Publisher}}</dd></div>{{end}}
+      {{if .Book.Published}}<div><dt>Published</dt><dd>{{formatPublished .Book.Published}}</dd></div>{{end}}
+      {{if .Book.Language}}<div><dt>Language</dt><dd>{{.Book.Language}}</dd></div>{{end}}
+      {{if .Book.ISBN}}<div><dt>ISBN</dt><dd>{{.Book.ISBN}}</dd></div>{{end}}
+      {{if not .Book.AddedAt.IsZero}}<div><dt>Added</dt><dd>{{.Book.AddedAt.Format "Jan 2, 2006"}}</dd></div>{{end}}
+    </dl>
+
+    {{if .Book.Tags}}
+    <div class="tag-list" aria-label="Tags">
+      {{range .Book.Tags}}
+      <a class="tag-pill" href="/tags/{{pathEscape (slugify .)}}">{{.}}</a>
+      {{end}}
+    </div>
+    {{end}}
+  </div>
+</article>
+{{end}}
