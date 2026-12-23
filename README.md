@@ -159,3 +159,20 @@ Tested OPDS 1.2 reader setup:
 - **KOReader**: Search → OPDS catalog → `+` → Enter catalog URL, username, and password.
 - **Moon+ Reader**: Net Library → Add New Catalog → Enter catalog URL and login.
 - **Cantook (Aldiko) / Thorium / PocketBook / Panels / FBReader**: Add OPDS catalog using the `/opds` URL and Basic Auth credentials.
+
+---
+
+## Uptime Monitoring & Email Alerts (Optional, $0/month)
+
+Google Cloud Monitoring includes **1,000,000 free uptime check executions/month**. You can create a dedicated `prober` account (`opds-admin user add --generate prober`) and configure 15-minute HTTPS uptime checks (with `--validate-ssl=true`) across 3 North America regions (`usa-virginia`, `usa-iowa`, `usa-oregon`) for:
+
+- Unauthenticated `GET /opds` → `401` (verifies auth enforcement)
+- Authenticated `GET /opds` → `200` containing `/opds/opensearch.xml`
+- Authenticated `GET /opds/opensearch.xml` → `200` containing `/opds/search?q={searchTerms}`
+- Authenticated `GET /opds/search?q=a` → `200` containing `http://opds-spec.org/acquisition`
+- Authenticated `GET /opds/books/<book-id>/download` with `Range: bytes=0-3` → `206` containing `PK` (verifies GCS streaming & EPUB header in 4 bytes)
+- Authenticated `GET /opds/books/<book-id>/thumbnail` with `Range: bytes=0-15` → `206` (verifies cover delivery in 16 bytes)
+- Authenticated `GET /` → `200` containing `<!DOCTYPE html>` (verifies HTML web catalog)
+
+Attach an email notification channel and an alerting policy on `monitoring.googleapis.com/uptime_check/check_passed` (`REDUCE_COUNT_FALSE > 1`) to receive email alerts whenever 2 or more regions fail simultaneously.
+
