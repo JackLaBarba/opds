@@ -75,7 +75,9 @@ export OPDS_BUCKET="your-gcp-project-id-opds-library"
 ### Managing Books
 
 ```bash
-# Add one or more EPUB files (extracts metadata and cover art automatically)
+# Add one or more EPUB files (extracts metadata and cover art automatically).
+# Re-running is idempotent: unchanged files are skipped, and edited/Calibre-polished
+# EPUBs matching an existing ISBN or Title + Author are updated in place (no duplicates).
 ./bin/opds-admin add ~/Books/dune.epub
 ./bin/opds-admin add ~/Downloads/*.epub
 

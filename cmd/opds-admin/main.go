@@ -130,7 +130,7 @@ func runAdd(ctx context.Context, cfg globalConfig, args []string) error {
 	fs.StringVar(&tagsCSV, "tags", "", "Override tags, comma-separated")
 	fs.StringVar(&summary, "summary", "", "Override book summary/description")
 	fs.StringVar(&language, "language", "", "Override language code (e.g. en)")
-	fs.BoolVar(&force, "force", false, "Add even if an EPUB with the same SHA-256 already exists")
+	fs.BoolVar(&force, "force", false, "Add as a new entry even if a matching book or SHA-256 already exists")
 	if err := parseInterspersedFlags(fs, args); err != nil {
 		return err
 	}
@@ -163,11 +163,11 @@ func runAdd(ctx context.Context, cfg globalConfig, args []string) error {
 	defer store.Close()
 
 	for _, f := range files {
-		book, skipped, err := admin.AddBook(ctx, store, f, opts)
+		book, status, err := admin.AddBook(ctx, store, f, opts)
 		if err != nil {
 			return err
 		}
-		if skipped {
+		if status == admin.AddSkipped {
 			fmt.Printf("SKIP (already in library): %s  [%s]\n", book.Title, book.ID)
 			continue
 		}
@@ -175,7 +175,11 @@ func runAdd(ctx context.Context, cfg globalConfig, args []string) error {
 		if book.Cover != nil {
 			coverNote = "with cover"
 		}
-		fmt.Printf("ADDED: %s (%s)  [%s]\n", book.Title, coverNote, book.ID)
+		label := "ADDED"
+		if status == admin.AddUpdated {
+			label = "UPDATED"
+		}
+		fmt.Printf("%s: %s (%s)  [%s]\n", label, book.Title, coverNote, book.ID)
 	}
 	return nil
 }

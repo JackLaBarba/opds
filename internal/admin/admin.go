@@ -47,36 +47,90 @@ type EditOptions struct {
 	ISBN        *string
 }
 
+// AddStatus describes whether AddBook created, updated, or skipped a book.
+type AddStatus int
+
+const (
+	AddCreated AddStatus = iota
+	AddUpdated
+	AddSkipped
+)
+
 // AddBook parses a local EPUB, uploads its binary and covers, and updates catalog.json.
-// Returns (book, skippedDuplicate, err).
-func AddBook(ctx context.Context, store storage.Store, epubPath string, opts AddOptions) (*catalog.Book, bool, error) {
+// If an identical SHA-256 already exists (and no metadata overrides or --force were passed),
+// it returns AddSkipped. If a book with the same ISBN or title+authors exists (e.g. after
+// editing metadata or polishing in Calibre), it updates that book in place and returns AddUpdated.
+func AddBook(ctx context.Context, store storage.Store, epubPath string, opts AddOptions) (*catalog.Book, AddStatus, error) {
 	meta, err := epub.ParseFile(epubPath)
 	if err != nil {
-		return nil, false, fmt.Errorf("parse %s: %w", epubPath, err)
-	}
-
-	// Pre-check for duplicate SHA-256 before uploading bytes.
-	if !opts.Force {
-		if existingCat, _, err := store.ReadCatalog(ctx); err == nil {
-			if dup := existingCat.FindBySHA256(meta.SHA256); dup != nil {
-				return dup, true, nil
-			}
-		} else if !errors.Is(err, storage.ErrNotFound) {
-			return nil, false, fmt.Errorf("read catalog: %w", err)
-		}
+		return nil, AddSkipped, fmt.Errorf("parse %s: %w", epubPath, err)
 	}
 
 	book := buildBookFromMeta(meta, opts)
+	overrides := hasAddOverrides(opts)
 
-	// Upload EPUB file.
-	f, err := os.Open(epubPath)
-	if err != nil {
-		return nil, false, fmt.Errorf("open epub for upload: %w", err)
+	var (
+		updatingID   string
+		prevFileObj  string
+		prevCover    *catalog.CoverInfo
+		reuseSameObj bool
+	)
+
+	// Pre-check catalog for identical SHA-256 (skip) or matching ISBN/title+authors (in-place update).
+	if !opts.Force {
+		if existingCat, _, err := store.ReadCatalog(ctx); err == nil {
+			if dup := existingCat.FindBySHA256(meta.SHA256); dup != nil {
+				if !overrides {
+					return dup, AddSkipped, nil
+				}
+				updatingID = dup.ID
+				book.ID = dup.ID
+				book.AddedAt = dup.AddedAt
+				book.File.Object = epubObjectKey(book.ID, book.Title)
+				prevFileObj = dup.File.Object
+				prevCover = dup.Cover
+				reuseSameObj = (book.File.Object == prevFileObj)
+			} else if match, _ := existingCat.FindMatch(book); match != nil {
+				updatingID = match.ID
+				book.ID = match.ID
+				book.AddedAt = match.AddedAt
+				book.File.Object = epubObjectKey(book.ID, book.Title)
+				prevFileObj = match.File.Object
+				prevCover = match.Cover
+			}
+		} else if !errors.Is(err, storage.ErrNotFound) {
+			return nil, AddSkipped, fmt.Errorf("read catalog: %w", err)
+		}
 	}
-	defer f.Close()
 
-	if err := store.PutObject(ctx, book.File.Object, f, book.File.MimeType); err != nil {
-		return nil, false, fmt.Errorf("upload epub: %w", err)
+	uploadedEPUB := false
+	uploadedFullCover := false
+	uploadedThumbCover := false
+
+	cleanupNewUploads := func() {
+		if uploadedEPUB && book.File.Object != prevFileObj {
+			_ = store.DeleteObject(ctx, book.File.Object)
+		}
+		if uploadedFullCover && (prevCover == nil || book.Cover.FullObject != prevCover.FullObject) {
+			_ = store.DeleteObject(ctx, book.Cover.FullObject)
+		}
+		if uploadedThumbCover && (prevCover == nil || book.Cover.ThumbObject != prevCover.ThumbObject) {
+			_ = store.DeleteObject(ctx, book.Cover.ThumbObject)
+		}
+	}
+
+	// Upload EPUB file (unless reusing the exact same unchanged object with metadata-only overrides).
+	if !reuseSameObj {
+		f, err := os.Open(epubPath)
+		if err != nil {
+			return nil, AddSkipped, fmt.Errorf("open epub for upload: %w", err)
+		}
+		defer f.Close()
+
+		if err := store.PutObject(ctx, book.File.Object, f, book.File.MimeType); err != nil {
+			return nil, AddSkipped, fmt.Errorf("upload epub: %w", err)
+		}
+		uploadedEPUB = true
 	}
 
 	// Upload cover & thumbnail if extracted.
@@ -84,14 +138,16 @@ func AddBook(ctx context.Context, store storage.Store, epubPath string, opts Add
 		fullKey := fmt.Sprintf("covers/%s/cover.jpg", book.ID)
 		thumbKey := fmt.Sprintf("covers/%s/thumb.jpg", book.ID)
 		if err := store.PutObject(ctx, fullKey, bytes.NewReader(meta.CoverJPEG), "image/jpeg"); err != nil {
-			_ = store.DeleteObject(ctx, book.File.Object)
-			return nil, false, fmt.Errorf("upload cover: %w", err)
+			cleanupNewUploads()
+			return nil, AddSkipped, fmt.Errorf("upload cover: %w", err)
 		}
+		uploadedFullCover = true
 		if err := store.PutObject(ctx, thumbKey, bytes.NewReader(meta.ThumbJPEG), "image/jpeg"); err != nil {
-			_ = store.DeleteObject(ctx, book.File.Object)
-			_ = store.DeleteObject(ctx, fullKey)
-			return nil, false, fmt.Errorf("upload thumbnail: %w", err)
+			book.Cover = &catalog.CoverInfo{FullObject: fullKey}
+			cleanupNewUploads()
+			return nil, AddSkipped, fmt.Errorf("upload thumbnail: %w", err)
 		}
+		uploadedThumbCover = true
 		book.Cover = &catalog.CoverInfo{
 			FullObject:  fullKey,
 			ThumbObject: thumbKey,
@@ -99,38 +155,70 @@ func AddBook(ctx context.Context, store storage.Store, epubPath string, opts Add
 		}
 	}
 
-	// Atomically append to catalog.json with optimistic concurrency retry.
-	var skipped *catalog.Book
+	// Atomically append or update in catalog.json with optimistic concurrency retry.
+	var (
+		skipped  *catalog.Book
+		replaced *catalog.Book
+		status   = AddCreated
+	)
 	err = updateCatalog(ctx, store, func(cat *catalog.Catalog) (bool, error) {
+		skipped = nil
+		replaced = nil
+		status = AddCreated
+
 		if !opts.Force {
-			if dup := cat.FindBySHA256(book.SHA256); dup != nil {
+			if dup := cat.FindBySHA256(book.SHA256); dup != nil && !overrides && dup.ID != updatingID {
 				skipped = dup
+				status = AddSkipped
 				return false, nil
+			}
+			if updatingID != "" {
+				if existing, idx := cat.FindByID(updatingID); existing != nil {
+					old := *existing
+					replaced = &old
+					book.AddedAt = existing.AddedAt
+					cat.Books[idx] = book
+					status = AddUpdated
+					return true, nil
+				}
+			}
+			if match, idx := cat.FindMatch(book); match != nil {
+				old := *match
+				replaced = &old
+				book.AddedAt = match.AddedAt
+				cat.Books[idx] = book
+				status = AddUpdated
+				return true, nil
 			}
 		}
 		cat.Books = append(cat.Books, book)
 		return true, nil
 	})
 	if err != nil {
-		// Best-effort cleanup of uploaded blobs if catalog update failed.
-		_ = store.DeleteObject(ctx, book.File.Object)
-		if book.Cover != nil {
-			_ = store.DeleteObject(ctx, book.Cover.FullObject)
-			_ = store.DeleteObject(ctx, book.Cover.ThumbObject)
-		}
-		return nil, false, err
+		cleanupNewUploads()
+		return nil, AddSkipped, err
 	}
 	if skipped != nil {
-		// Another concurrent upload beat us with the same SHA-256; clean up orphan upload.
-		_ = store.DeleteObject(ctx, book.File.Object)
-		if book.Cover != nil {
-			_ = store.DeleteObject(ctx, book.Cover.FullObject)
-			_ = store.DeleteObject(ctx, book.Cover.ThumbObject)
-		}
-		return skipped, true, nil
+		cleanupNewUploads()
+		return skipped, AddSkipped, nil
 	}
 
-	return &book, false, nil
+	// Clean up any stale GCS objects whose paths changed when updating an existing book.
+	if replaced != nil {
+		if replaced.File.Object != "" && replaced.File.Object != book.File.Object {
+			_ = store.DeleteObject(ctx, replaced.File.Object)
+		}
+		if replaced.Cover != nil {
+			if book.Cover == nil || book.Cover.FullObject != replaced.Cover.FullObject {
+				_ = store.DeleteObject(ctx, replaced.Cover.FullObject)
+			}
+			if book.Cover == nil || book.Cover.ThumbObject != replaced.Cover.ThumbObject {
+				_ = store.DeleteObject(ctx, replaced.Cover.ThumbObject)
+			}
+		}
+	}
+
+	return &book, status, nil
 }
 
 // ListBooks loads all books from catalog.json sorted by title.
@@ -403,11 +491,6 @@ func buildBookFromMeta(meta *epub.Metadata, opts AddOptions) catalog.Book {
 		lang = strings.TrimSpace(opts.Language)
 	}
 
-	slug := catalog.TruncateRunes(catalog.Slugify(title), 80)
-	if slug == "" {
-		slug = "book"
-	}
-
 	return catalog.Book{
 		ID:          id,
 		SHA256:      meta.SHA256,
@@ -424,12 +507,30 @@ func buildBookFromMeta(meta *epub.Metadata, opts AddOptions) catalog.Book {
 		ISBN:        meta.ISBN,
 		AddedAt:     time.Now().UTC(),
 		File: catalog.FileInfo{
-			Object:    fmt.Sprintf("books/%s/%s.epub", id, slug),
+			Object:    epubObjectKey(id, title),
 			Filename:  catalog.SafeFilename(title, authors),
 			MimeType:  "application/epub+zip",
 			SizeBytes: meta.SizeBytes,
 		},
 	}
+}
+
+func epubObjectKey(id, title string) string {
+	slug := catalog.TruncateRunes(catalog.Slugify(title), 80)
+	if slug == "" {
+		slug = "book"
+	}
+	return fmt.Sprintf("books/%s/%s.epub", id, slug)
+}
+
+func hasAddOverrides(opts AddOptions) bool {
+	return strings.TrimSpace(opts.Title) != "" ||
+		len(opts.Authors) > 0 ||
+		strings.TrimSpace(opts.Series) != "" ||
+		opts.SeriesIndex != nil ||
+		len(opts.Tags) > 0 ||
+		strings.TrimSpace(opts.Summary) != "" ||
+		strings.TrimSpace(opts.Language) != ""
 }
 
 func updateCatalog(ctx context.Context, store storage.Store, mutate func(*catalog.Catalog) (bool, error)) error {

@@ -102,6 +102,82 @@ func (c *Catalog) FindBySHA256(hash string) *Book {
 	return nil
 }
 
+// FindMatch finds an existing book representing the same work/edition when an EPUB's
+// bytes changed (for example after editing metadata or opening in Calibre).
+// It matches first by normalized ISBN (10+ digits/X), then by normalized title + authors.
+func (c *Catalog) FindMatch(candidate Book) (*Book, int) {
+	candISBN := normalizeISBN(candidate.ISBN)
+	if candISBN != "" {
+		for i := range c.Books {
+			if normalizeISBN(c.Books[i].ISBN) == candISBN {
+				return &c.Books[i], i
+			}
+		}
+	}
+
+	candTitle := Slugify(candidate.Title)
+	candAuthors := normalizedAuthorSlugs(candidate.Authors)
+	if candTitle == "" || len(candAuthors) == 0 {
+		return nil, -1
+	}
+	for i := range c.Books {
+		if Slugify(c.Books[i].Title) != candTitle {
+			continue
+		}
+		if equalStringSlices(normalizedAuthorSlugs(c.Books[i].Authors), candAuthors) {
+			return &c.Books[i], i
+		}
+	}
+	return nil, -1
+}
+
+func normalizeISBN(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			b.WriteByte(c)
+		} else if c == 'x' || c == 'X' {
+			b.WriteByte('X')
+		}
+	}
+	out := b.String()
+	if len(out) < 10 {
+		return ""
+	}
+	return out
+}
+
+func normalizedAuthorSlugs(authors []Author) []string {
+	seen := make(map[string]struct{}, len(authors))
+	var out []string
+	for _, a := range authors {
+		slug := firstNonEmpty(a.Slug, Slugify(a.Name))
+		if slug == "" {
+			continue
+		}
+		if _, ok := seen[slug]; ok {
+			continue
+		}
+		seen[slug] = struct{}{}
+		out = append(out, slug)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // AllSorted returns all books sorted alphabetically by sort title.
 func (c *Catalog) AllSorted() []Book {
 	out := make([]Book, len(c.Books))
